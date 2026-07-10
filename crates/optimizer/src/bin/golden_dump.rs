@@ -22,7 +22,10 @@
 //! - The placement emit order is `nest`'s own order (slotmap slot order — a pure function of the
 //!   deterministic op history); it is part of the contract, so it is dumped unsorted.
 
-use ironnest_optimizer::{Placement, Scalar, nest, nest_multistart, nest_per_item};
+use ironnest_optimizer::{
+    NestConfig, Placement, PlacementStrategy, Scalar, nest, nest_multistart, nest_per_item,
+    nest_with_config,
+};
 use std::fmt::Write as _;
 
 /// `w × h` axis-aligned rectangle, lower-left at the origin (CCW).
@@ -263,6 +266,150 @@ fn dump() -> String {
         3,
     );
     write_solution(&mut out, &ms.placements, &ms.unplaced);
+
+    // Multi-start where the JITTERED-order start wins (the order-diversification path): overflow
+    // demand (946 area in 900) so the starts genuinely differ, and at this seed the best-of-3 argmax
+    // keeps start k=2 — the trailing jittered block of the contiguous-block policy (verified:
+    // per-start placed areas [646, 646, 673]). This case is the cross-platform byte-stability PROOF
+    // for the jittered path (`start_order_policy`), which the all-placing `multistart-mixed` case
+    // above can never exercise (its starts tie and the earliest-k canonical start always wins).
+    writeln!(out, "# multistart-overflow").unwrap();
+    let mo = nest_multistart(
+        &[rect(13.0, 7.0), rect(10.0, 10.0)],
+        &[6, 4],
+        &rect(30.0, 30.0),
+        &[],
+        0.0,
+        &CARDINAL,
+        4,
+        500,
+        3,
+    );
+    write_solution(&mut out, &mo.placements, &mo.unplaced);
+
+    // --- NFP-mode cases (feature #4, docs/03 §9.2) — APPENDED, existing cases byte-frozen. -----
+    // The integer NFP pipeline is byte-deterministic by construction; these cases are the
+    // cross-platform PROOF for: contact-quality placement (the exact-fit artifact killer), the
+    // concave-pocket NFP-hole path, the concave-container + keep-out IFP classification, the
+    // min_sep-inflated footprint path, and the DP-decimation → offset → quantize chain. All fully
+    // place in construction (no debug-CI separation cost); `nfp-multistart` follows in N3 with the
+    // policy it exercises.
+    let nfp_cfg = |min_sep: Scalar, seed: u64| NestConfig {
+        min_sep,
+        seed,
+        budget: 400,
+        restarts: 1,
+        strategy: PlacementStrategy::Nfp,
+    };
+    let per_item = |n: usize| -> Vec<Vec<Scalar>> { (0..n).map(|_| CARDINAL.to_vec()).collect() };
+
+    // Contact-quality: 9 squares of 10 in a 30.01 sheet — 3 columns of 3, ~100 % util (the
+    // sampling engine's touching-artifact makes this impossible for it).
+    writeln!(out, "# nfp-contact-columns").unwrap();
+    let sol = nest_with_config(
+        &[rect(10.0, 10.0)],
+        &[9],
+        &rect(30.01, 30.01),
+        &[],
+        &per_item(1),
+        &nfp_cfg(0.0, 1),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Concave pocket: a C-part whose 12×12 pocket must host one of the two 8×8 squares.
+    writeln!(out, "# nfp-concave-pocket").unwrap();
+    let c_part = vec![
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 4.0],
+        [8.0, 4.0],
+        [8.0, 16.0],
+        [20.0, 16.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let sol = nest_with_config(
+        &[c_part, rect(8.0, 8.0)],
+        &[1, 2],
+        &rect(42.0, 30.0),
+        &[],
+        &per_item(2),
+        &nfp_cfg(0.0, 2),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Concave L-container + keep-out hole: the face-classified IFP + zone folding, end to end.
+    writeln!(out, "# nfp-l-sheet-hole").unwrap();
+    let l_container = vec![
+        [0.0, 0.0],
+        [60.0, 0.0],
+        [60.0, 30.0],
+        [30.0, 30.0],
+        [30.0, 60.0],
+        [0.0, 60.0],
+    ];
+    let keepout = vec![[12.0, 12.0], [20.0, 12.0], [20.0, 20.0], [12.0, 20.0]];
+    let sol = nest_with_config(
+        &[rect(13.0, 7.0)],
+        &[6],
+        &l_container,
+        &[keepout],
+        &per_item(1),
+        &nfp_cfg(0.0, 3),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // min_sep through the whole integer pipeline (inflated footprints → NFP → □E → verify).
+    writeln!(out, "# nfp-min-sep").unwrap();
+    let sol = nest_with_config(
+        &[rect(13.0, 7.0), rect(10.0, 10.0)],
+        &[4, 2],
+        &rect(45.0, 45.0),
+        &[],
+        &per_item(2),
+        &nfp_cfg(0.375, 5),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // NFP-mode multi-start where the JITTERED start wins: overflow demand, and at this seed the
+    // best-of-3 argmax keeps start k=2 (the trailing jittered block) — verified: the K=3 result
+    // differs from BOTH canonical starts (K=1 at seed and seed+1), placed areas 673 vs 646. This
+    // pins the NFP-mode multistart path (shared read-only cache incl. under `--features parallel`,
+    // block policy, jitter) into the cross-platform byte-identity contract.
+    writeln!(out, "# nfp-multistart").unwrap();
+    let sol = nest_with_config(
+        &[rect(13.0, 7.0), rect(10.0, 10.0)],
+        &[6, 4],
+        &rect(30.0, 30.0),
+        &[],
+        &per_item(2),
+        &NestConfig {
+            min_sep: 0.0,
+            seed: 3,
+            budget: 500,
+            restarts: 3,
+            strategy: PlacementStrategy::Nfp,
+        },
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Decimated curved part at min_sep > 0: DP-decimation → offset → quantize → NFP chain.
+    writeln!(out, "# nfp-decimated-circle").unwrap();
+    let sol = nest_with_config(
+        &[circle_64(12.0)],
+        &[3],
+        &rect(60.0, 60.0),
+        &[],
+        &per_item(1),
+        &nfp_cfg(1.0, 8),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
 
     out
 }

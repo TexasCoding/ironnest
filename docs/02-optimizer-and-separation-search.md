@@ -430,6 +430,90 @@ gap, and best-of-K multi-start closes a chunk of it deterministically. For the c
 (the real target), `restarts=N` is the lever — benchmark there to pick K. Every separation- or
 construction-side micro-tweak (B3, C2, and the §11 four) is dominated by it.
 
+### 11.2 Round 3 (2026-07-09): Deepnest gap analysis — two levers shipped, one measured dead end
+
+A source-verified read of Deepnest/SVGnest (exact-NFP contact placement + a GA over insertion order
+and rotations, NFP-cached, anytime) framed three near-term levers. All three were implemented and
+measured; two shipped, one was reverted with a mechanism-level explanation.
+
+**Shipped 1 — deterministic early-terminate in the sample evaluator** (sparrow's `upper_bound`
+bailout, §4.3, previously forgone). Now that the evaluator sums in canonical sorted-`HazKey` order,
+a **strict-greater** bailout on the running partial sum is *provably decision-identical* to the full
+sum: terms are strictly positive, so a truncated value (returned only when partial > bound) and the
+full value land on the same side of every downstream compare, and any value that is *kept* is an
+exact full sum. Bounds plumbed: `BestSamples::upper_bound()` into the sampling loops, the descent's
+current eval into the coordinate descent, best-so-far into `lowest_overlap_pose` (plus an
+`OverlapScratch` to stop per-sample allocations). **Result:** placements byte-identical (goldens
+untouched — the proof the invariant holds), separation-heavy probes ~12–14 % faster (bricks
+2423→2094 ms, pentagon 3374→2964 ms, bricks K=8 22.5→19.4 s). The remaining hot cost is
+`collect_poly_collisions` itself, which a bound cannot skip without forking deeper into the CDE.
+
+**Shipped 2 — multi-start order diversification** (`start_order_policy`, `ORDER_JITTER = 0.3`).
+Round 2's multi-start varies only the sampling noise; every start still inserts in the same
+largest-first order — the one dimension Deepnest's GA searches that we didn't. Now the **trailing
+`⌊K/2⌋` starts** re-sort with seeded multiplicative noise on the diameter keys (drawn ascending-id
+from the start's own PRNG, before any placement draw); the leading `⌈K/2⌉` — including `k = 0`, so
+`n_starts == 1 ≡ nest()` — stay canonical. Two split designs were measured:
+- **Splitting at all matters**: jittering *all* `k > 0` regressed (order noise replaced the proven
+  sampling-noise breadth; mixed 4-type K=8 94.2 → 93.2 %).
+- **Contiguous blocks beat k-parity interleaving.** Parity ("odd k jitter") aliases the canonical
+  half with every-other absolute seed stream, so for a fixed base seed half the canonical streams
+  are unreachable at *any* K — measured on the consumer corpus (below) as a floor drop no K could
+  repair. The block split keeps the canonical streams contiguous from `seed`, so
+  `nest_multistart(seed, 2K)` provably contains every canonical stream of `nest_multistart(seed, K)`
+  — **the old best-of-K is a floor for the new best-of-2K**.
+
+On 5 base seeds at K=8 (`examples/orderdiv.rs`, block policy): similar-diameter corpus 94.22 →
+93.83 % (−0.4 pp); **diameter-misleading strips corpus 94.15 → 95.45 % mean, best seeds 94.8 →
+95.9 %** — order jitter pays exactly where largest-diameter-first is a trap (long skinny parts
+out-diameter compact high-area parts), at little cost elsewhere. The per-start wiring lives in one
+place (`multistart_start`, a doc(hidden) test hook), so the sequential and `parallel` builds cannot
+drift. Cross-platform byte-stability of the jittered path is pinned by the new
+**`multistart-overflow` golden case** (overflow demand; the best-of-3 winner is the k=2 *jittered*
+start, per-start areas [646, 646, 673]) — the pre-existing `multistart-mixed` case all-places and
+ties, so it can only ever exercise k=0.
+
+**Consumer-corpus measurement** (`drawing_and_gcode` `tools/nest_benchmark.py --mixed` semantics:
+13-type realistic cut list, 120×60 sheet, 1.3× over-subscribed, `part_gap 0.375` / `edge_margin
+0.5`, cardinal rotations, budget 500, base seeds 1–4 — the #258 acceptance harness; Python BLF
+baseline 75.5 %, rectpack floor 67.3 %):
+
+| config | per-seed utilization (seeds 1–4) | mean | wall-clock/nest |
+|---|---|---|---|
+| v0.4.1, `restarts=8` (current pin) | 82.76 / 82.76 / 82.76 / 82.76 | 82.76 % | 214–236 s |
+| this round, `restarts=8` | 81.58 / 81.58 / 82.47 / 83.66 | 82.32 % | 177–204 s |
+| this round, **`restarts=16`** | 83.66 / 83.66 / 83.66 / 82.76 | **83.44 %** | 311–345 s |
+
+v0.4.1's all-canonical best-of-8 **saturates at 82.76 % on every seed** — more canonical breadth
+cannot move it. At the same K=8 the split halves canonical coverage, so the floor can dip (81.58 %);
+at **`restarts=16`** the contiguous canonical block covers exactly v0.4.1's 8 streams, so its
+82.76 % is the guaranteed floor (measured: held on all 4 seeds) and the 8 jittered starts add the
+upside (83.66 % — the harness's all-time best — on 3 of 4 seeds): **+0.68 pp mean, +0.9 pp typical,
+at ~1.45× the old wall-clock** (the early-terminate speedup funds part of the doubling). **Ship the
+engine bump and `DEFAULT_RESTARTS = 16` together** — the new engine at the old K=8 pin is a small
+mean regression, the pair is a strict improvement.
+
+**Reverted — the compression phase** (sparrow's compress loop, the §4.5 adaptation this doc
+recommended trying gently after §11's 18 %-at-once failure). Implemented as a stepping virtual-wall
+keep-out (2 % of occupied width per step, walled twin container per step, separate, adopt-on-
+feasible, then refill via the insertion driver; fixed rounds/steps). **Zero density change on every
+probe** — rectangles, bricks, pentagon, the mixed 105 % corpus, and an L-shaped-container probe
+(internal-fragmentation case), across seeds — at 2–3.5× the runtime (bricks 2.1→7.0 s, mixed K=1
+3.6→12.7 s). *Mechanism, not tuning:* in a **fixed bin**, `sep::try_insert` already seeds each
+unplaced part at its lowest-overlap pose and lets the GLS move **every** neighbour under strike
+pressure — a part-sized, perfectly-targeted squeeze. An untargeted global wall squeeze is a strictly
+weaker version of the mechanism that already ran, and its freed edge slice at 92–96 % util is always
+sub-part-sized (our objective is discrete part admission, not sparrow's continuous strip width — the
+squeeze only pays in part-sized quanta that don't exist at these utilizations). This also explains
+§11's place-all-then-separate regression from first principles. **Do not re-try wall/shrink
+compression in the fixed-bin engine.**
+
+**Standing conclusion.** With breadth (multi-start × order diversification) and the evaluator bailout
+banked, the remaining Deepnest-class density gap is the §11 architectural one: **exact-NFP contact
+placement** (integer-arithmetic Minkowski on discrete rotations — Deepnest's own robustness answer,
+and *more* cross-platform-deterministic than floats, not less) and part-in-hole nesting. That is a
+build, not a tune — spec it against the consumer's `nest_benchmark.py --mixed` before committing.
+
 ## References
 - sparrow — `https://github.com/JeroenGar/sparrow` · paper arXiv `2509.13329`.
 - jagua-rs CDE — DOI `10.1287/ijoc.2024.1025` · arXiv `2508.08341` ·

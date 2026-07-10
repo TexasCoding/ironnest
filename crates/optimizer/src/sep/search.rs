@@ -12,7 +12,7 @@
 //!   translation axes) and never touches continuous trig;
 //! - candidate ties break deterministically ([`SampleEval`]'s total order; first-min on equal eval).
 
-use super::evaluator::{SampleEval, SeparationEvaluator, unweighted_overlap};
+use super::evaluator::{OverlapScratch, SampleEval, SeparationEvaluator, unweighted_overlap};
 use crate::prng::Prng;
 use ironnest_cde::entities::{Item, Layout};
 use ironnest_cde::geometry::geo_enums::RotationRange;
@@ -58,14 +58,17 @@ pub fn search_placement(
     let mut best = BestSamples::new(cfg.n_coord_descents, item_min_dim * UNIQUE_SAMPLE_THRESHOLD);
 
     // Always evaluate the current pose — separation must never make an item worse than staying put.
-    let ref_eval = evaluator.evaluate_sample(ref_dt);
+    // Evaluated exactly (Invalid bound = no early terminate): it seeds the best-samples set.
+    let ref_eval = evaluator.evaluate_sample(ref_dt, SampleEval::Invalid);
     best.report(ref_dt, ref_eval);
 
-    // Focused sampling around the item's pre-move footprint.
+    // Focused sampling around the item's pre-move footprint. `best.upper_bound()` is the
+    // early-terminate bound: a sample that provably cannot enter the best-samples set is abandoned
+    // mid-summation (decisions identical to the full sum — see `evaluate_sample`).
     if let Some(focused) = UniformBBoxSampler::new(focus_bbox, item, container_bbox) {
         for _ in 0..cfg.n_focussed_samples {
             let dt = focused.sample(prng);
-            let eval = evaluator.evaluate_sample(dt);
+            let eval = evaluator.evaluate_sample(dt, best.upper_bound());
             best.report(dt, eval);
         }
     }
@@ -74,7 +77,7 @@ pub fn search_placement(
     if let Some(container) = UniformBBoxSampler::new(container_bbox, item, container_bbox) {
         for _ in 0..cfg.n_container_samples {
             let dt = container.sample(prng);
-            let eval = evaluator.evaluate_sample(dt);
+            let eval = evaluator.evaluate_sample(dt, best.upper_bound());
             best.report(dt, eval);
         }
     }
@@ -194,12 +197,15 @@ pub fn lowest_overlap_pose(
     let container_bbox = layout.container.outer_cd.bbox;
     let sampler = UniformBBoxSampler::new(container_bbox, item, container_bbox)?;
     let mut buff = (*item.shape_cd).clone();
+    let mut scratch = OverlapScratch::default();
 
     let mut best: Option<(DTransformation, Scalar)> = None;
     for _ in 0..n_samples {
         let dt = sampler.sample(prng);
         buff.transform_from(&item.shape_cd, &dt.compose());
-        let loss = unweighted_overlap(layout, &buff);
+        // Early-terminate against the best-so-far (strict-greater → decisions identical to exact).
+        let bound = best.as_ref().map_or(Scalar::INFINITY, |&(_, b)| b);
+        let loss = unweighted_overlap(layout, &buff, bound, &mut scratch);
         if best.as_ref().is_none_or(|(_, b)| loss < *b) {
             best = Some((dt, loss));
         }
@@ -330,7 +336,9 @@ fn refine_coord_desc(
     // is a fixed integer (never a clock) — determinism-safe.
     let mut iters = 0u32;
     while let Some(candidates) = cd.ask() {
-        let evals = candidates.map(|c| evaluator.evaluate_sample(c));
+        // Early-terminate bound = the descent's current eval: a candidate that exceeds it is
+        // `worse` and discarded whether truncated or exact, so the descent path is identical.
+        let evals = candidates.map(|c| evaluator.evaluate_sample(c, cd.eval));
         // First-min on ties → deterministic.
         let best = if evals[0] <= evals[1] {
             (candidates[0], evals[0])
