@@ -26,6 +26,10 @@
 
 mod improve;
 mod loss;
+/// The exact-NFP construction substrate (feature #4, docs/03). Doc-hidden pub: exposed only so
+/// `tests/nfp_props.rs` can drive it directly; NOT a stable API (the `multistart_start` precedent).
+#[doc(hidden)]
+pub mod nfp;
 mod prng;
 mod search;
 mod sep;
@@ -288,6 +292,211 @@ pub fn nest_per_item(
     seed: u64,
     budget: u64,
 ) -> NestSolution {
+    nest_core(
+        items,
+        qty,
+        container,
+        holes,
+        min_sep,
+        rotations_deg,
+        seed,
+        budget,
+        InsertionOrder::Canonical,
+    )
+}
+
+/// How a nest run orders item types for insertion. Construction, refill, and the separation
+/// insertion driver all follow this one order.
+#[derive(Clone, Copy, Debug)]
+enum InsertionOrder {
+    /// Largest-first (descending CD-shape diameter; stable on ties) — the single-start canonical
+    /// order. [`nest`] / [`nest_per_item`] always use this, as does multi-start's start `k = 0`.
+    Canonical,
+    /// Largest-first under seeded multiplicative noise on the sort keys — the multi-start
+    /// **order-diversification** lever (the trailing start block). A single greedy order explores only one
+    /// basin per PRNG stream; jittering the order lets different starts try genuinely different
+    /// insertion sequences (the dimension Deepnest's GA searches). One factor in
+    /// `[1 − ORDER_JITTER, 1 + ORDER_JITTER)` is drawn per successfully-imported item type from the
+    /// start's own seeded PRNG (ascending-id draw order — fixed; import success is itself a pure
+    /// function of the input), so the order is a pure function of `(seed, inputs)`.
+    Jittered,
+}
+
+/// Multiplicative half-width of the [`InsertionOrder::Jittered`] sort-key noise. `0.3` lets a part
+/// up to ~2× smaller in diameter occasionally insert first, which is enough to reorder heterogeneous
+/// mixes without degenerating into a random shuffle (largest-first remains the strong prior).
+const ORDER_JITTER: Scalar = 0.3;
+
+/// The insertion-order policy for multi-start start `k` of `starts`: the K starts are **split
+/// between the two diversity axes in contiguous blocks** — the first `⌈K/2⌉` starts (including the
+/// canonical `k = 0`, so `n_starts == 1` ≡ [`nest`]) keep the largest-first order and diversify
+/// through sampling noise alone; the remaining starts additionally jitter the insertion order. A
+/// union of both axes measurably beats spending every start on either one (jittering all `k > 0`
+/// regressed the mixed-corpus probe — order noise *replaced* the proven sampling-noise breadth
+/// instead of adding to it). Pure function of `(k, starts)` — deterministic.
+///
+/// **Why contiguous blocks, not `k`-parity interleaving:** the canonical half must occupy the seed
+/// streams `seed..seed+⌈K/2⌉` *consecutively*, so `nest_multistart(seed, 2K)`'s canonical block
+/// covers exactly the stream range `nest_multistart(seed, K)` covered in an all-canonical build —
+/// making the old result a **guaranteed floor** when K is doubled. Parity interleaving (tried
+/// first) aliased "canonical" with every-other absolute stream, so for a fixed base seed half the
+/// canonical streams became permanently unreachable at any K — measured on the consumer corpus as
+/// a floor drop (82.76 % → 81.9 %) that raising K could not repair.
+///
+/// Cross-platform byte-stability of the jittered path is proven by the `multistart-overflow`
+/// golden case (`bin/golden_dump.rs`), whose winning start is a jittered one.
+fn start_order_policy(k: u64, starts: u64) -> InsertionOrder {
+    if k < starts.div_ceil(2) {
+        InsertionOrder::Canonical
+    } else {
+        InsertionOrder::Jittered
+    }
+}
+
+/// One multi-start start, exactly as [`nest_multistart_per_item`] runs it: seed
+/// `seed.wrapping_add(k)` plus the per-`(k, starts)` insertion-order policy
+/// ([`start_order_policy`]). The single source of truth for the start wiring — both `run_starts`
+/// builds call this, which is what makes the sequential and parallel builds byte-identical by
+/// construction.
+///
+/// Hidden from docs: public only so the integration tests can reconstruct the engine's exact
+/// per-start behaviour; NOT a stable API.
+#[doc(hidden)]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn multistart_start(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    min_sep: Scalar,
+    rotations_deg: &[Vec<Scalar>],
+    seed: u64,
+    budget: u64,
+    k: u64,
+    starts: u64,
+) -> NestSolution {
+    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
+        return NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        };
+    };
+    multistart_start_imported(
+        &problem,
+        qty,
+        seed,
+        budget,
+        k,
+        starts,
+        PlacementStrategy::Sampling,
+        None,
+    )
+}
+
+/// [`multistart_start`] over an already-imported [`Problem`] — the form `run_starts` uses so the K
+/// starts share ONE import (the N1a hoist). Import is a pure function, so this is byte-identical
+/// to `multistart_start`'s own import for the same raw inputs; the per-start seed and order-policy
+/// wiring still has exactly one definition (here).
+#[allow(clippy::too_many_arguments)]
+fn multistart_start_imported(
+    problem: &Problem,
+    qty: &[usize],
+    seed: u64,
+    budget: u64,
+    k: u64,
+    starts: u64,
+    strategy: PlacementStrategy,
+    nfp_cache: Option<&nfp::NfpCache>,
+) -> NestSolution {
+    nest_core_imported(
+        problem,
+        qty,
+        seed.wrapping_add(k),
+        budget,
+        start_order_policy(k, starts),
+        strategy,
+        nfp_cache,
+    )
+}
+
+/// Which constructive placement engine a nest run uses (feature #4, docs/03).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementStrategy {
+    /// The shipped sampling pipeline (uniform sampling + bottom-left slide + improvement rounds).
+    /// The default — byte-identical to every pre-NFP release.
+    #[default]
+    Sampling,
+    /// Exact-NFP constructive placement (docs/03): feasible region = IFP ∖ ⋃NFP in scaled integer
+    /// arithmetic, candidates at region vertices, the CDE as the verification arbiter, sampling
+    /// fallback per part. The separation tail runs unchanged.
+    Nfp,
+}
+
+/// Configuration for [`nest_with_config`] — the consolidation point for run knobs (docs/03 §7).
+/// All fields carry their [`nest`] / [`nest_multistart`] meanings.
+#[derive(Clone, Debug)]
+pub struct NestConfig {
+    pub min_sep: Scalar,
+    pub seed: u64,
+    pub budget: u64,
+    /// Best-of-K multi-start count (clamped to ≥ 1; `1` = a single canonical start).
+    pub restarts: usize,
+    pub strategy: PlacementStrategy,
+}
+
+/// Errors from the strategy-bearing entry points. The sampling paths are infallible (malformed
+/// input degrades to an all-unplaced solution, unchanged); NFP mode HARD-ERRORS on out-of-domain
+/// coordinates instead of silently degrading (docs/03 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestError {
+    /// The NFP integer domain gate: worst-case scaled boolean-op coordinate too large.
+    NfpInputDomain { worst_case_grid: i64 },
+}
+
+impl std::fmt::Display for NestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NestError::NfpInputDomain { worst_case_grid } => write!(
+                f,
+                "NFP input domain exceeded (worst-case scaled coordinate {worst_case_grid}); \
+                 shrink the problem coordinates or use PlacementStrategy::Sampling"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NestError {}
+
+impl From<nfp::NfpError> for NestError {
+    fn from(e: nfp::NfpError) -> Self {
+        match e {
+            nfp::NfpError::InputDomain { worst_case_grid } => {
+                NestError::NfpInputDomain { worst_case_grid }
+            }
+        }
+    }
+}
+
+/// Nests with an explicit [`NestConfig`] — the strategy-bearing entry point (per-item rotation
+/// semantics, best-of-K multi-start). With `strategy: Sampling` this is exactly
+/// [`nest_multistart_per_item`] (byte-identical; locked by test). With `strategy: Nfp` the
+/// constructive phase is the exact-NFP placer over ONE cache built per call and shared read-only
+/// by all K starts (docs/03 §6); everything else — the separation tail, the multi-start block
+/// policy, the keep-best reduction — is unchanged.
+///
+/// # Errors
+/// [`NestError::NfpInputDomain`] iff `strategy == Nfp` and the scaled coordinates exceed the
+/// integer domain gate.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_with_config(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    rotations_deg: &[Vec<Scalar>],
+    config: &NestConfig,
+) -> Result<NestSolution, NestError> {
     assert_eq!(
         items.len(),
         qty.len(),
@@ -298,7 +507,190 @@ pub fn nest_per_item(
         rotations_deg.len(),
         "items and per-item rotations must be the same length"
     );
+    let starts = config.restarts.max(1);
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
 
+    let Some(problem) = import_problem(items, container, holes, config.min_sep, rotations_deg)
+    else {
+        return Ok(NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        });
+    };
+    // The NFP cache: built ONCE per call, before the starts fork; shared read-only (docs/03 §6).
+    let cache = match config.strategy {
+        PlacementStrategy::Sampling => None,
+        PlacementStrategy::Nfp => Some(nfp::NfpCache::build(
+            &problem.entities,
+            &problem.rotations_deg,
+            &problem.rotations_rad,
+            &problem.container,
+        )?),
+    };
+
+    let runs = run_starts_with(
+        &problem,
+        qty,
+        config.seed,
+        config.budget,
+        starts,
+        &areas,
+        config.strategy,
+        cache.as_ref(),
+    );
+    let mut best: Option<(NestSolution, Scalar)> = None;
+    for (sol, area) in runs {
+        let better = best
+            .as_ref()
+            .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
+        if better {
+            best = Some((sol, area));
+        }
+    }
+    Ok(best
+        .expect("restarts is clamped to >= 1, so at least one solution is produced")
+        .0)
+}
+
+/// Multi-sheet nest with an explicit [`NestConfig`] (the [`nest_multi_multistart_per_item`]
+/// semantics: sheets fill in order, leftovers spill forward, per-sheet best-of-K). With
+/// `strategy: Sampling` this is exactly [`nest_multi_multistart_per_item`] (byte-identical;
+/// test-locked). With `strategy: Nfp` the container-independent [`nfp::PartsGeometry`] —
+/// footprints and the pairwise NFP table — is built **once** and shared across every sheet
+/// (docs/03 §6); only the per-sheet IFPs are assembled per container.
+///
+/// # Errors
+/// [`NestError::NfpInputDomain`] iff `strategy == Nfp` and any sheet (or the parts) exceeds the
+/// integer domain gate.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_multi_with_config(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    sheets: &[Sheet],
+    rotations_deg: &[Vec<Scalar>],
+    config: &NestConfig,
+) -> Result<MultiSheetSolution, NestError> {
+    assert_eq!(
+        items.len(),
+        qty.len(),
+        "items and qty must be the same length"
+    );
+    assert_eq!(
+        items.len(),
+        rotations_deg.len(),
+        "items and per-item rotations must be the same length"
+    );
+    let starts = config.restarts.max(1);
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
+
+    let mut parts: Option<std::sync::Arc<nfp::PartsGeometry>> = None;
+    let mut remaining = qty.to_vec();
+    let mut per_sheet = Vec::with_capacity(sheets.len());
+
+    for (i, sheet) in sheets.iter().enumerate() {
+        // Same per-sheet seed derivation as `nest_multi_multistart_per_item`.
+        let sheet_seed = config.seed.wrapping_add(i as u64);
+        let Some(problem) = import_problem(
+            items,
+            &sheet.outline,
+            &sheet.holes,
+            config.min_sep,
+            rotations_deg,
+        ) else {
+            // Malformed sheet: nothing places on it; demand spills forward (the existing multi
+            // semantics — a malformed container yields an all-unplaced sheet).
+            per_sheet.push(Vec::new());
+            continue;
+        };
+        let cache = match config.strategy {
+            PlacementStrategy::Sampling => None,
+            PlacementStrategy::Nfp => {
+                // Parts built once (items are identical on every sheet — import is a pure
+                // function, so sheet 0's footprints are bit-identical to any sheet's).
+                let p = if let Some(p) = &parts {
+                    p.clone()
+                } else {
+                    let built = std::sync::Arc::new(nfp::PartsGeometry::build(
+                        &problem.entities,
+                        &problem.rotations_deg,
+                        &problem.rotations_rad,
+                    )?);
+                    parts = Some(built.clone());
+                    built
+                };
+                Some(nfp::NfpCache::assemble(p, &problem.container)?)
+            }
+        };
+
+        let runs = run_starts_with(
+            &problem,
+            &remaining,
+            sheet_seed,
+            config.budget,
+            starts,
+            &areas,
+            config.strategy,
+            cache.as_ref(),
+        );
+        let mut best: Option<(NestSolution, Scalar)> = None;
+        for (sol, area) in runs {
+            let better = best
+                .as_ref()
+                .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
+            if better {
+                best = Some((sol, area));
+            }
+        }
+        let sol = best
+            .expect("restarts is clamped to >= 1, so at least one solution is produced")
+            .0;
+
+        for p in &sol.placements {
+            remaining[p.item] -= 1;
+        }
+        per_sheet.push(sol.placements);
+        if remaining.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+
+    per_sheet.resize_with(sheets.len(), Vec::new);
+    let unplaced = remaining
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &n)| std::iter::repeat_n(i, n))
+        .collect();
+    Ok(MultiSheetSolution {
+        per_sheet,
+        unplaced,
+    })
+}
+
+/// The imported, placement-ready problem (the N1a import hoist — docs/03 §6): items, container,
+/// and normalized rotation sets, built ONCE per public call by [`import_problem`] and shared
+/// read-only by every multi-start start (and, later, the NFP cache precompute). Import is a pure
+/// function of its inputs — no PRNG, no ambient state — so "import once, reuse per start" is
+/// byte-identical to the previous "import inside every start"; the untouched goldens are the
+/// proof. No interior mutability anywhere inside, so a `&Problem` crossing the sanctioned
+/// multi-start threads is shared IMMUTABLE state (the parallel-exception argument is unchanged);
+/// each start clones the container into its own `Layout`.
+struct Problem {
+    entities: Vec<Option<Item>>,
+    container: Container,
+    rotations_deg: Vec<Vec<Scalar>>,
+    rotations_rad: Vec<Vec<Scalar>>,
+}
+
+/// Imports items + container (with holes) into a [`Problem`]. Returns `None` iff the container (or
+/// an in-bounds hole) is malformed — the caller then places nothing (conservative — never silently
+/// place into an intended keep-out).
+fn import_problem(
+    items: &[Vec<[Scalar; 2]>],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    min_sep: Scalar,
+    rotations_deg: &[Vec<Scalar>],
+) -> Option<Problem> {
     let cde_config = default_cde_config();
     let min_item_separation = (min_sep > 0.0).then_some(min_sep);
     let mut importer = Importer::new(cde_config, None, min_item_separation, None);
@@ -317,19 +709,12 @@ pub fn nest_per_item(
         .iter()
         .map(|r| if r.is_empty() { vec![0.0] } else { r.clone() })
         .collect();
-    let rotations_rad_per_item: Vec<Vec<Scalar>> = rotations_deg_per_item
+    let rotations_rad: Vec<Vec<Scalar>> = rotations_deg_per_item
         .iter()
         .map(|r| r.iter().map(|d| d.to_radians()).collect())
         .collect();
 
-    // Import the container (with its holes as quality-0 keep-out zones). A malformed container or
-    // hole ⇒ nothing can be placed (conservative — never silently place into an intended keep-out).
-    let Some(container_entity) = import_container_with_holes(&importer, container, holes) else {
-        return NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        };
-    };
+    let container = import_container_with_holes(&importer, container, holes)?;
 
     // Import items. A malformed item ⇒ that whole type is unplaced. High-vertex curved parts get
     // their collision footprint decimated by the importer's `collision_decimation` (gated per-shape in
@@ -347,59 +732,184 @@ pub fn nest_per_item(
         entities.push(importer.import_item(&ext_item).ok());
     }
 
-    let mut layout = Layout::new(container_entity);
+    Some(Problem {
+        entities,
+        container,
+        rotations_deg: rotations_deg_per_item,
+        rotations_rad,
+    })
+}
+
+/// The full nest pipeline behind [`nest`] / [`nest_per_item`] / the multi-start drivers.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn nest_core(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    min_sep: Scalar,
+    rotations_deg: &[Vec<Scalar>],
+    seed: u64,
+    budget: u64,
+    insertion_order: InsertionOrder,
+) -> NestSolution {
+    assert_eq!(
+        items.len(),
+        qty.len(),
+        "items and qty must be the same length"
+    );
+    assert_eq!(
+        items.len(),
+        rotations_deg.len(),
+        "items and per-item rotations must be the same length"
+    );
+
+    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
+        return NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        };
+    };
+    nest_core_imported(
+        &problem,
+        qty,
+        seed,
+        budget,
+        insertion_order,
+        PlacementStrategy::Sampling,
+        None,
+    )
+}
+
+/// The placement pipeline over an already-imported [`Problem`] — one multi-start start's worth of
+/// work. Byte-identical to the pre-hoist `nest_core` for the same inputs (Sampling strategy).
+/// Under [`PlacementStrategy::Nfp`] the constructive phase is the NFP placer (docs/03 §5) over the
+/// shared prebuilt `nfp_cache`; the separation tail runs unchanged in both modes.
+#[allow(clippy::too_many_arguments)]
+fn nest_core_imported(
+    problem: &Problem,
+    qty: &[usize],
+    seed: u64,
+    budget: u64,
+    insertion_order: InsertionOrder,
+    strategy: PlacementStrategy,
+    nfp_cache: Option<&nfp::NfpCache>,
+) -> NestSolution {
+    let Problem {
+        entities,
+        container,
+        rotations_deg: _,
+        rotations_rad: rotations_rad_per_item,
+    } = problem;
+    let items_len = entities.len();
+
+    let mut layout = Layout::new(container.clone());
     let mut prng = Prng::seed_from_u64(seed);
 
-    // Placement order: largest items first (descending CD-shape diameter); stable on ties.
-    let mut order: Vec<usize> = (0..items.len())
-        .filter(|&i| entities[i].is_some())
+    // Placement order: largest items first (descending CD-shape diameter); stable on ties. Under
+    // `Jittered` the diameters are first scaled by seeded per-type noise factors — drawn here,
+    // BEFORE any placement sampling, in ascending-id order (a fixed draw order is part of the
+    // determinism contract). `Canonical` draws nothing, so the single-start PRNG stream (and the
+    // existing goldens) are untouched.
+    let sort_keys: Vec<Scalar> = entities
+        .iter()
+        .map(|e| {
+            e.as_ref().map_or(0.0, |item| {
+                let d = item.shape_cd.diameter;
+                match insertion_order {
+                    InsertionOrder::Canonical => d,
+                    InsertionOrder::Jittered => {
+                        d * prng.range(1.0 - ORDER_JITTER, 1.0 + ORDER_JITTER)
+                    }
+                }
+            })
+        })
         .collect();
-    order.sort_by(|&a, &b| {
-        let da = entities[a].as_ref().unwrap().shape_cd.diameter;
-        let db = entities[b].as_ref().unwrap().shape_cd.diameter;
-        // descending; diameters are finite (valid polygons) so partial_cmp never returns None.
-        db.partial_cmp(&da).unwrap()
-    });
+    let mut order: Vec<usize> = (0..items_len).filter(|&i| entities[i].is_some()).collect();
+    // Descending; `total_cmp` is a deterministic total order (keys are finite for valid polygons)
+    // and the stable sort keeps ascending-id order on exact ties.
+    order.sort_by(|&a, &b| sort_keys[b].total_cmp(&sort_keys[a]));
 
-    let mut placed_per_type = vec![0usize; items.len()];
-    constructive_fill(
-        &mut layout,
-        &entities,
-        &order,
-        qty,
-        &rotations_rad_per_item,
-        &mut prng,
-        budget,
-        &mut placed_per_type,
-    );
+    let mut placed_per_type = vec![0usize; items_len];
+    match strategy {
+        PlacementStrategy::Sampling => {
+            constructive_fill(
+                &mut layout,
+                entities,
+                &order,
+                qty,
+                rotations_rad_per_item,
+                &mut prng,
+                budget,
+                &mut placed_per_type,
+            );
 
-    // Improvement: compact placed items toward the bottom-left, then fill freed space. Fixed number
-    // of rounds (no wall clock); deterministic via the same seeded PRNG stream.
-    improve::improve(
-        &mut layout,
-        &entities,
-        &order,
-        qty,
-        &rotations_rad_per_item,
-        &mut prng,
-        budget,
-        IMPROVE_ROUNDS,
-        &mut placed_per_type,
-    );
+            // Improvement: compact placed items toward the bottom-left, then fill freed space.
+            // Fixed number of rounds (no wall clock); deterministic via the same seeded PRNG stream.
+            improve::improve(
+                &mut layout,
+                entities,
+                &order,
+                qty,
+                rotations_rad_per_item,
+                &mut prng,
+                budget,
+                IMPROVE_ROUNDS,
+                &mut placed_per_type,
+            );
+        }
+        PlacementStrategy::Nfp => {
+            let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
+            let mut placed_obs: Vec<nfp::PlacedObstacle> = Vec::new();
+            let mut stats = nfp::place::NfpPlaceStats::default();
+            // Construction + exactly ONE refill pass (docs/03 §5.3): the slide compaction is
+            // skipped (it would smear the □E backoff), so a second identical pass — which can
+            // exploit space opened by later types' fallback placements — is all a refill can do.
+            for _ in 0..2 {
+                nfp::place::place_pass(
+                    &mut layout,
+                    entities,
+                    &order,
+                    qty,
+                    rotations_rad_per_item,
+                    cache,
+                    &mut prng,
+                    budget,
+                    &mut placed_obs,
+                    &mut placed_per_type,
+                    &mut stats,
+                );
+            }
+            // Belt-and-braces (docs/03 §9.2): an NFP construction can never leave an infeasible
+            // layout — every pose passed the CDE arbiter.
+            debug_assert!(
+                layout.is_feasible(),
+                "NFP construction left an infeasible layout"
+            );
+        }
+    }
 
     // Separation search (Phase 2b): for any still-unplaced part, allow overlap then shove neighbours
     // apart (sparrow GLS) to discover interlocking arrangements greedy construction cannot reach. A
     // no-op when everything already placed, so the dense rectangular cases pay nothing.
     sep::run_separation(
         &mut layout,
-        &entities,
+        entities,
         &order,
         qty,
         &mut prng,
         &mut placed_per_type,
     );
 
-    let placements = extract_placements(&layout, &entities);
+    // NOTE(2026-07-09): a compression phase (sparrow's compress loop as a stepping virtual-wall
+    // keep-out + re-separate + refill) was implemented here, measured, and REVERTED: zero density
+    // change on every probe (rect/brick/pentagon/mixed/L-sheet, all seeds) at 2–3.5× the runtime.
+    // Mechanism: in a fixed bin, `sep::try_insert` already seeds each unplaced part at its
+    // lowest-overlap pose and lets the GLS move every neighbour — a part-sized, perfectly-targeted
+    // squeeze — so an untargeted global wall squeeze is subsumed. See docs/02 §11.2.
+
+    let placements = extract_placements(&layout, entities);
 
     let mut unplaced = vec![];
     for (i, (&want, &got)) in qty.iter().zip(&placed_per_type).enumerate() {
@@ -425,9 +935,20 @@ pub fn nest_per_item(
 /// * every other argument carries its [`nest`] meaning. Start *k* uses `seed.wrapping_add(k)`; the
 ///   PRNG's `SplitMix64` expansion decorrelates adjacent seeds into well-separated streams.
 ///
-/// Determinism: each start is the byte-stable [`nest`] pipeline; the keep-best reduction maximises the
-/// total placed **area** (a deterministic, fixed-order float sum compared via `total_cmp`) and keeps
-/// the earliest *k* on a tie — the chosen layout is byte-identical for the same arguments.
+/// The K starts are split between two diversity axes in contiguous blocks (v0.5, a
+/// placement-changing change for `n_starts > 1` vs v0.4): the **first `⌈K/2⌉` starts** keep the
+/// canonical largest-first insertion order and diversify through sampling noise alone; the
+/// **remaining starts** additionally re-sort the insertion order under seeded multiplicative key
+/// noise — breadth over the order dimension, which pays on mixes where largest-diameter-first is
+/// misleading (e.g. long skinny parts; measured +1.0 pp mean on a strips+squares corpus at K=8,
+/// ~no cost on similar-diameter mixes — `examples/orderdiv.rs`). Because the canonical block is
+/// contiguous from `seed`, doubling `n_starts` keeps every canonical stream the smaller run
+/// explored — the old best-of-K is a floor for the new best-of-2K at the same seed.
+///
+/// Determinism: each start is a byte-stable pipeline whose insertion order is a pure function of
+/// `(seed, k, inputs)`; the keep-best reduction maximises the total placed **area** (a
+/// deterministic, fixed-order float sum compared via `total_cmp`) and keeps the earliest *k* on a
+/// tie — the chosen layout is byte-identical for the same arguments.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn nest_multistart(
@@ -470,23 +991,30 @@ pub fn nest_multistart_per_item(
     budget: u64,
     n_starts: usize,
 ) -> NestSolution {
+    assert_eq!(
+        items.len(),
+        qty.len(),
+        "items and qty must be the same length"
+    );
+    assert_eq!(
+        items.len(),
+        rotations_deg.len(),
+        "items and per-item rotations must be the same length"
+    );
     let starts = n_starts.max(1);
     let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
 
+    // Import ONCE (the N1a hoist); all K starts share the immutable `Problem` read-only.
+    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
+        return NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        };
+    };
+
     // Run the K independent starts (sequentially by default; on threads under the `parallel` feature —
     // byte-identical either way). Returned as `(solution, placed_area)` in k = 0..starts order.
-    let runs = run_starts(
-        items,
-        qty,
-        container,
-        holes,
-        min_sep,
-        rotations_deg,
-        seed,
-        budget,
-        starts,
-        &areas,
-    );
+    let runs = run_starts(&problem, qty, seed, budget, starts, &areas);
 
     // Keep-best reduction in canonical k order: strictly-greater placed area wins, an exact tie keeps
     // the earliest k (lowest seed offset). A single `total_cmp` per step on each solution's own
@@ -505,33 +1033,32 @@ pub fn nest_multistart_per_item(
         .0
 }
 
-/// Runs `starts` independent constructions, start *k* at `seed.wrapping_add(k)`, returning
-/// `(solution, placed_area)` in `0..starts` order. **Sequential** build: a plain loop.
+/// Runs `starts` independent constructions over one shared imported [`Problem`], start *k* at
+/// `seed.wrapping_add(k)`, returning `(solution, placed_area)` in `0..starts` order.
+/// **Sequential** build: a plain loop.
 #[cfg(not(feature = "parallel"))]
 #[allow(clippy::too_many_arguments)]
-fn run_starts(
-    items: &[Vec<[Scalar; 2]>],
+fn run_starts_with(
+    problem: &Problem,
     qty: &[usize],
-    container: &[[Scalar; 2]],
-    holes: &[Vec<[Scalar; 2]>],
-    min_sep: Scalar,
-    rotations_deg: &[Vec<Scalar>],
     seed: u64,
     budget: u64,
     starts: usize,
     areas: &[Scalar],
+    strategy: PlacementStrategy,
+    nfp_cache: Option<&nfp::NfpCache>,
 ) -> Vec<(NestSolution, Scalar)> {
     (0..starts as u64)
         .map(|k| {
-            let sol = nest_per_item(
-                items,
+            let sol = multistart_start_imported(
+                problem,
                 qty,
-                container,
-                holes,
-                min_sep,
-                rotations_deg,
-                seed.wrapping_add(k),
+                seed,
                 budget,
+                k,
+                starts as u64,
+                strategy,
+                nfp_cache,
             );
             let area = placed_area(&sol, areas);
             (sol, area)
@@ -539,41 +1066,67 @@ fn run_starts(
         .collect()
 }
 
-/// Runs `starts` independent constructions concurrently on scoped threads (one per start), returning
-/// `(solution, placed_area)` in `0..starts` order — **byte-identical** to the sequential build: each
-/// start is the self-contained, golden-stable [`nest_per_item`] (own PRNG, own `Layout`, no shared
-/// mutable state), the results are collected in `k` order via ordered join handles, and the caller's
-/// keep-best reduction runs afterwards in that same fixed order, so completion order is irrelevant and
-/// no float sum ever crosses a thread. This is the one sanctioned use of threads (the multi-start
-/// meta-loop only — never inside a placement search); the cross-platform golden run under
-/// `--features parallel` is the standing proof it matches the sequential snapshot.
-#[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)]
+/// The Sampling-mode shim (the pre-NFP `run_starts` semantics, byte-frozen).
 fn run_starts(
-    items: &[Vec<[Scalar; 2]>],
+    problem: &Problem,
     qty: &[usize],
-    container: &[[Scalar; 2]],
-    holes: &[Vec<[Scalar; 2]>],
-    min_sep: Scalar,
-    rotations_deg: &[Vec<Scalar>],
     seed: u64,
     budget: u64,
     starts: usize,
     areas: &[Scalar],
 ) -> Vec<(NestSolution, Scalar)> {
+    run_starts_with(
+        problem,
+        qty,
+        seed,
+        budget,
+        starts,
+        areas,
+        PlacementStrategy::Sampling,
+        None,
+    )
+}
+
+/// Runs `starts` independent constructions concurrently on scoped threads (one per start), returning
+/// `(solution, placed_area)` in `0..starts` order — **byte-identical** to the sequential build: each
+/// start is the self-contained [`multistart_start_imported`] (own PRNG, own `Layout`; the shared
+/// [`Problem`] is IMMUTABLE — no interior mutability — so no shared *mutable* state crosses threads;
+/// the identical per-start seed + order policy as the sequential build), the results are collected
+/// in `k` order via ordered join handles, and the caller's keep-best reduction runs afterwards in
+/// that same fixed order, so completion order is irrelevant and no float sum ever crosses a thread.
+/// This is the one sanctioned use of threads (the multi-start meta-loop only — never inside a
+/// placement search); the cross-platform golden run under `--features parallel` is the standing
+/// proof it matches the sequential snapshot.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn run_starts_with(
+    problem: &Problem,
+    qty: &[usize],
+    seed: u64,
+    budget: u64,
+    starts: usize,
+    areas: &[Scalar],
+    strategy: PlacementStrategy,
+    nfp_cache: Option<&nfp::NfpCache>,
+) -> Vec<(NestSolution, Scalar)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..starts as u64)
             .map(|k| {
                 scope.spawn(move || {
-                    let sol = nest_per_item(
-                        items,
+                    // The same `multistart_start_imported` as the sequential build — the per-start
+                    // seed and order policy have a single definition, so the two builds cannot
+                    // drift. The `Problem` and the optional `NfpCache` cross the threads as
+                    // immutable references (no interior mutability — the sanctioned-exception
+                    // argument, docs/03 §6/§8 rule 9).
+                    let sol = multistart_start_imported(
+                        problem,
                         qty,
-                        container,
-                        holes,
-                        min_sep,
-                        rotations_deg,
-                        seed.wrapping_add(k),
+                        seed,
                         budget,
+                        k,
+                        starts as u64,
+                        strategy,
+                        nfp_cache,
                     );
                     let area = placed_area(&sol, areas);
                     (sol, area)

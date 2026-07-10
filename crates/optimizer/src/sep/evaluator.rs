@@ -11,10 +11,10 @@
 //! otherwise [`SampleEval::Collision`] with the total weighted overlap.
 //!
 //! ironnest adaptation: the item being moved is **removed from the layout before** the search, so
-//! there is no self-collision to filter (sparrow keeps it in and excludes it). We forgo sparrow's
-//! `upper_bound` early-bailout in favour of a **canonical summation order** (sorted [`HazKey`]) so
-//! the weighted loss is byte-identical regardless of CDE traversal order — robustness over the
-//! constant-factor speedup. `+ − × ÷ sqrt` only.
+//! there is no self-collision to filter (sparrow keeps it in and excludes it). The summation runs in
+//! a **canonical order** (sorted [`HazKey`]) so the weighted loss is byte-identical regardless of
+//! CDE traversal order — which is also what re-admits sparrow's `upper_bound` early-bailout
+//! deterministically (see [`SeparationEvaluator::evaluate_sample`]). `+ − × ÷ sqrt` only.
 
 use super::proxy::{
     quantify_collision_poly_container, quantify_collision_poly_hole, quantify_collision_poly_poly,
@@ -49,6 +49,18 @@ impl SampleEval {
             SampleEval::Clear { loss } => (0, loss),
             SampleEval::Collision { loss } => (1, loss),
             SampleEval::Invalid => (2, Scalar::INFINITY),
+        }
+    }
+
+    /// The weighted-overlap sum above which a `Collision` candidate can no longer rank better than
+    /// `self` — the early-terminate bound for [`SeparationEvaluator::evaluate_sample`]. A `Clear`
+    /// bound is unbeatable by any collision (threshold 0); an `Invalid` bound rejects nothing
+    /// (threshold ∞).
+    fn collision_threshold(self) -> Scalar {
+        match self {
+            SampleEval::Clear { .. } => 0.0,
+            SampleEval::Collision { loss } => loss,
+            SampleEval::Invalid => Scalar::INFINITY,
         }
     }
 }
@@ -92,11 +104,11 @@ pub struct SeparationEvaluator<'a> {
     /// Scratch collision collector, reused (cleared, capacity retained) across every
     /// [`Self::evaluate_sample`] call instead of allocating a fresh one per candidate pose — the
     /// separator evaluates ~hundreds of poses per move. Reuse is byte-identical: the canonical
-    /// `terms` sort below makes the summed loss independent of this collector's contents/order.
+    /// `hazards` sort below makes the summed loss independent of this collector's contents/order.
     collector: BasicHazardCollector,
-    /// Scratch `(HazKey, weighted term)` buffer, reused per candidate (sorted in place each time so
-    /// the float sum is canonical regardless of CDE traversal order).
-    terms: Vec<(HazKey, Scalar)>,
+    /// Scratch `(HazKey, HazardEntity)` buffer, reused per candidate (sorted in place each time so
+    /// the quantify-and-sum loop runs in canonical order regardless of CDE traversal order).
+    hazards: Vec<(HazKey, HazardEntity)>,
 }
 
 impl<'a> SeparationEvaluator<'a> {
@@ -116,13 +128,25 @@ impl<'a> SeparationEvaluator<'a> {
             container_bbox: layout.container.outer_cd.bbox,
             shape_buff: (*item.shape_cd).clone(),
             collector: BasicHazardCollector::with_capacity(cap),
-            terms: Vec::with_capacity(cap),
+            hazards: Vec::with_capacity(cap),
         }
     }
 
     /// Scores the pose `dt`: transform the item there, ask the CDE which hazards it hits, and sum
     /// their weighted overlap proxy in canonical [`HazKey`] order.
-    pub fn evaluate_sample(&mut self, dt: DTransformation) -> SampleEval {
+    ///
+    /// `bound` enables the **deterministic early-terminate** (sparrow's `upper_bound` bailout,
+    /// re-admitted now that the summation order is canonical): the running partial sum is compared
+    /// against the bound's collision threshold after every term and the remaining (expensive)
+    /// pole-pair quantifications are skipped once the candidate provably cannot rank better than
+    /// `bound`. Because every term is strictly positive and the bailout is **strict-greater**, a
+    /// truncated result is returned only when it (and therefore the full sum) already exceeds the
+    /// bound — callers compare it against that same bound and discard it, so every downstream
+    /// accept/reject/store decision is **identical** to the full summation, and any value that is
+    /// actually kept is an exact, fully-summed loss. The truncation point is a pure function of the
+    /// canonical term order and byte-identical partial sums, so it is cross-platform deterministic.
+    /// Pass [`SampleEval::Invalid`] (threshold ∞) to force an exact evaluation.
+    pub fn evaluate_sample(&mut self, dt: DTransformation, bound: SampleEval) -> SampleEval {
         let t = dt.compose();
         self.shape_buff.transform_from(&self.item.shape_cd, &t);
 
@@ -147,10 +171,13 @@ impl<'a> SeparationEvaluator<'a> {
             return SampleEval::Clear { loss: 0.0 };
         }
 
-        // Canonical summation: gather (HazKey, weighted term) into the reused `terms` buffer, sort by
-        // key, then sum — so the total is independent of the CDE's traversal order and byte-identical
-        // across platforms. (Destructure so the map closure borrows only the read-only fields, leaving
-        // `terms`/`collector` free to be borrowed for the extend/iter.)
+        // Canonical summation with early terminate: gather the colliding (HazKey, HazardEntity)
+        // pairs into the reused `hazards` buffer, sort by key (cheap — no quantification yet), then
+        // quantify-and-accumulate in that canonical order, abandoning the candidate once the partial
+        // sum strictly exceeds the bound's threshold. The total is independent of the CDE's traversal
+        // order and byte-identical across platforms. (Destructure so the loop borrows only the
+        // read-only fields, leaving `hazards`/`collector` free.)
+        let threshold = bound.collision_threshold();
         let Self {
             layout,
             tracker,
@@ -158,71 +185,118 @@ impl<'a> SeparationEvaluator<'a> {
             container_bbox,
             shape_buff,
             collector,
-            terms,
+            hazards,
             ..
         } = self;
-        terms.clear();
-        terms.extend(collector.iter().map(|(hkey, haz)| {
+        hazards.clear();
+        hazards.extend(collector.iter().map(|(hkey, haz)| (hkey, *haz)));
+        hazards.sort_unstable_by_key(|(hkey, _)| *hkey);
+
+        let mut loss: Scalar = 0.0;
+        for (hkey, haz) in &*hazards {
             let term = match haz {
                 HazardEntity::PlacedItem { pk: other_pk, .. } => {
                     let other_shape = &layout.placed_items[*other_pk].shape;
-                    let loss = quantify_collision_poly_poly(other_shape, shape_buff);
-                    loss * tracker.pair_weight(*current_pk, *other_pk)
+                    let pair_loss = quantify_collision_poly_poly(other_shape, shape_buff);
+                    pair_loss * tracker.pair_weight(*current_pk, *other_pk)
                 }
                 HazardEntity::Exterior => {
-                    let loss = quantify_collision_poly_container(shape_buff, *container_bbox);
-                    loss * tracker.container_weight(*current_pk)
+                    let cont_loss = quantify_collision_poly_container(shape_buff, *container_bbox);
+                    cont_loss * tracker.container_weight(*current_pk)
                 }
                 // A hole / keep-out zone the part must avoid (the interior-void path); shares the
                 // item's single static-hazard GLS weight with the exterior.
                 HazardEntity::Hole { .. } | HazardEntity::InferiorQualityZone { .. } => {
-                    let hole_shape = &layout.cde().hazards_map[hkey].shape;
-                    let loss = quantify_collision_poly_hole(shape_buff, hole_shape);
-                    loss * tracker.container_weight(*current_pk)
+                    let hole_shape = &layout.cde().hazards_map[*hkey].shape;
+                    let hole_loss = quantify_collision_poly_hole(shape_buff, hole_shape);
+                    hole_loss * tracker.container_weight(*current_pk)
                 }
             };
-            (hkey, term)
-        }));
-        terms.sort_unstable_by_key(|(hkey, _)| *hkey);
-
-        let loss: Scalar = terms.iter().map(|(_, term)| *term).sum();
+            loss += term;
+            if loss > threshold {
+                // Cannot rank better than `bound` (terms are strictly positive, so the full sum is
+                // ≥ this partial). Truncated — valid only for rejection against `bound`.
+                return SampleEval::Collision { loss };
+            }
+        }
         SampleEval::Collision { loss }
     }
 }
 
+/// Reusable scratch for [`unweighted_overlap`] — the seed sampler evaluates hundreds of poses per
+/// insertion, so the collector and hazard buffer are allocated once by the caller and reused.
+#[derive(Debug, Default)]
+pub struct OverlapScratch {
+    collector: BasicHazardCollector,
+    hazards: Vec<(HazKey, HazardEntity)>,
+}
+
 /// The **unweighted** overlap of `shape` against everything currently in `layout` (no item is
 /// excluded — used to seed a not-yet-placed part at its lowest-overlap pose, where there is no GLS
-/// weight row yet). Summed in canonical [`HazKey`] order. Returns `0.0` for a collision-free pose.
+/// weight row yet). Quantified and summed in canonical [`HazKey`] order. Returns `0.0` for a
+/// collision-free pose.
+///
+/// `bound` is the same **strict-greater early-terminate** as
+/// [`SeparationEvaluator::evaluate_sample`]: once the partial sum exceeds `bound` the remaining
+/// quantifications are skipped and the (truncated, still `> bound`) partial is returned — callers
+/// compare against that same bound, so decisions are identical to the full sum. Pass
+/// [`Scalar::INFINITY`] for an exact evaluation.
 #[must_use]
-pub fn unweighted_overlap(layout: &Layout, shape: &SPolygon) -> Scalar {
-    let mut collector = BasicHazardCollector::with_capacity(layout.placed_items.len() + 1);
-    layout.cde().collect_poly_collisions(shape, &mut collector);
-    if collector.is_empty() {
+pub fn unweighted_overlap(
+    layout: &Layout,
+    shape: &SPolygon,
+    bound: Scalar,
+    scratch: &mut OverlapScratch,
+) -> Scalar {
+    scratch.collector.clear();
+    layout
+        .cde()
+        .collect_poly_collisions(shape, &mut scratch.collector);
+    if scratch.collector.is_empty() {
         return 0.0;
     }
     let container_bbox = layout.container.outer_cd.bbox;
-    let mut terms: Vec<(HazKey, Scalar)> = collector
-        .iter()
-        .map(|(hkey, haz)| {
-            let term = match haz {
-                HazardEntity::PlacedItem { pk: other_pk, .. } => {
-                    quantify_collision_poly_poly(&layout.placed_items[*other_pk].shape, shape)
-                }
-                HazardEntity::Exterior => quantify_collision_poly_container(shape, container_bbox),
-                HazardEntity::Hole { .. } | HazardEntity::InferiorQualityZone { .. } => {
-                    quantify_collision_poly_hole(shape, &layout.cde().hazards_map[hkey].shape)
-                }
-            };
-            (hkey, term)
-        })
-        .collect();
-    terms.sort_unstable_by_key(|(hkey, _)| *hkey);
-    terms.iter().map(|(_, term)| *term).sum()
+    scratch.hazards.clear();
+    scratch
+        .hazards
+        .extend(scratch.collector.iter().map(|(hkey, haz)| (hkey, *haz)));
+    scratch.hazards.sort_unstable_by_key(|(hkey, _)| *hkey);
+
+    let mut loss: Scalar = 0.0;
+    for (hkey, haz) in &scratch.hazards {
+        let term = match haz {
+            HazardEntity::PlacedItem { pk: other_pk, .. } => {
+                quantify_collision_poly_poly(&layout.placed_items[*other_pk].shape, shape)
+            }
+            HazardEntity::Exterior => quantify_collision_poly_container(shape, container_bbox),
+            HazardEntity::Hole { .. } | HazardEntity::InferiorQualityZone { .. } => {
+                quantify_collision_poly_hole(shape, &layout.cde().hazards_map[*hkey].shape)
+            }
+        };
+        loss += term;
+        if loss > bound {
+            return loss; // truncated — valid only for rejection against `bound`
+        }
+    }
+    loss
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::float_cmp)] // exact-value mapping IS the property under test (determinism)
+    fn collision_threshold_maps_bounds() {
+        // Clear is unbeatable by any collision → 0; Collision bounds by its loss; Invalid bounds
+        // nothing (∞ ⇒ exact evaluation).
+        assert_eq!(SampleEval::Clear { loss: 0.0 }.collision_threshold(), 0.0);
+        assert_eq!(
+            SampleEval::Collision { loss: 3.5 }.collision_threshold(),
+            3.5
+        );
+        assert_eq!(SampleEval::Invalid.collision_threshold(), Scalar::INFINITY);
+    }
 
     #[test]
     fn sample_eval_total_order() {

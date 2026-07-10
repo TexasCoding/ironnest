@@ -12,9 +12,10 @@
 //! byte-identical, cross-platform-reproducible output (proven by the Phase-3 golden).
 
 use ironnest_core::{
-    Sheet, nest_multi_multistart_per_item as nest_multi_multistart_impl,
-    nest_multi_per_item as nest_multi_impl, nest_multistart_per_item as nest_multistart_impl,
-    nest_per_item as nest_impl,
+    NestConfig, PlacementStrategy, Sheet,
+    nest_multi_multistart_per_item as nest_multi_multistart_impl,
+    nest_multi_per_item as nest_multi_impl, nest_multi_with_config,
+    nest_multistart_per_item as nest_multistart_impl, nest_per_item as nest_impl, nest_with_config,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -115,6 +116,19 @@ fn extract_angles(elems: &[Bound<'_, PyAny>], ctx: &str) -> PyResult<Vec<f64>> {
     Ok(out)
 }
 
+/// Parses the `strategy` kwarg: `"sampling"` (the default engine) or `"nfp"` (the exact-NFP
+/// constructive mode, feature #4 — docs/03). Raises `ValueError` on anything else — never a
+/// silent fallback (a placement-changing knob must fail loudly).
+fn parse_strategy(strategy: &str) -> PyResult<PlacementStrategy> {
+    match strategy {
+        "sampling" => Ok(PlacementStrategy::Sampling),
+        "nfp" => Ok(PlacementStrategy::Nfp),
+        other => Err(PyValueError::new_err(format!(
+            "strategy must be \"sampling\" or \"nfp\", got \"{other}\""
+        ))),
+    }
+}
+
 /// Nest `items` (one outline per part type, each `[[x, y], …]` in item-local coordinates) into a
 /// single irregular `container` outline.
 ///
@@ -179,7 +193,7 @@ fn extract_angles(elems: &[Bound<'_, PyAny>], ctx: &str) -> PyResult<Vec<f64>> {
 ///
 /// The same arguments always produce a byte-identical result.
 #[pyfunction]
-#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1))]
+#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1, strategy="sampling"))]
 #[allow(clippy::needless_pass_by_value)] // PyO3 marshals owned Vecs out of the Python objects
 #[allow(clippy::too_many_arguments)] // injected `py` GIL token + the oracle's input surface (mirrors the Rust API)
 fn nest(
@@ -193,6 +207,7 @@ fn nest(
     seed: u64,
     budget: u64,
     restarts: usize,
+    strategy: &str,
 ) -> PyResult<(Vec<PyPlacement>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -206,6 +221,7 @@ fn nest(
     // it touches Python objects, so it must run while the GIL is held. The result is a plain, owned
     // `Vec<Vec<f64>>` the `Ungil` solve closure can take by reference.
     let rotations = parse_rotations(&rotations, items.len())?;
+    let strategy = parse_strategy(strategy)?;
 
     // Release the GIL for the (synchronous, potentially long) solve so the caller's other Python
     // threads keep running — without this a worker-thread nest freezes the whole interpreter: the
@@ -214,19 +230,34 @@ fn nest(
     // `Ungil` and this is the textbook PyO3 release pattern. It does NOT touch the determinism
     // contract: no threads run *inside* the solve (single canonical worker, CLAUDE.md), so output
     // stays byte-identical.
-    let solution = py.detach(|| {
-        // `restarts <= 1` runs the single-start pipeline (byte-identical to the historical `nest`);
-        // `> 1` runs the deterministic best-of-K multi-start. Both honour the determinism contract.
-        if restarts <= 1 {
-            nest_impl(
-                &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
-            )
-        } else {
-            nest_multistart_impl(
-                &items, &qty, &container, &holes, min_sep, &rotations, seed, budget, restarts,
-            )
-        }
-    });
+    let solution = py
+        .detach(|| {
+            // Sampling keeps the historical branches byte-for-byte; NFP routes through the config
+            // entry point (docs/03). Both honour the determinism contract.
+            match strategy {
+                PlacementStrategy::Sampling if restarts <= 1 => Ok(nest_impl(
+                    &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
+                )),
+                PlacementStrategy::Sampling => Ok(nest_multistart_impl(
+                    &items, &qty, &container, &holes, min_sep, &rotations, seed, budget, restarts,
+                )),
+                PlacementStrategy::Nfp => nest_with_config(
+                    &items,
+                    &qty,
+                    &container,
+                    &holes,
+                    &rotations,
+                    &NestConfig {
+                        min_sep,
+                        seed,
+                        budget,
+                        restarts,
+                        strategy,
+                    },
+                ),
+            }
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let placements = solution
         .placements
@@ -262,7 +293,7 @@ fn nest(
 /// Each sheet is nested with a seed derived deterministically from `seed`, so the result is
 /// byte-identical for the same arguments.
 #[pyfunction]
-#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1))]
+#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1, strategy="sampling"))]
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::too_many_arguments)] // `py` is the injected GIL token (not an oracle input); the rest are the oracle's input surface
 fn nest_multi(
@@ -275,6 +306,7 @@ fn nest_multi(
     seed: u64,
     budget: u64,
     restarts: usize,
+    strategy: &str,
 ) -> PyResult<(Vec<Vec<PyPlacement>>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -287,6 +319,7 @@ fn nest_multi(
     // Resolve `rotations` (uniform or per-item) into one set per item while the GIL is held — see the
     // note in `nest`.
     let rotations = parse_rotations(&rotations, items.len())?;
+    let strategy = parse_strategy(strategy)?;
 
     let sheets: Vec<Sheet> = sheets
         .into_iter()
@@ -296,15 +329,29 @@ fn nest_multi(
     // Release the GIL for the solve — see the note in `nest` for the why and the safety argument.
     // `restarts <= 1` is the historical single-start spill; `> 1` packs each sheet best-of-K. Both
     // honour the determinism contract.
-    let solution = py.detach(|| {
-        if restarts <= 1 {
-            nest_multi_impl(&items, &qty, &sheets, min_sep, &rotations, seed, budget)
-        } else {
-            nest_multi_multistart_impl(
+    let solution = py
+        .detach(|| match strategy {
+            PlacementStrategy::Sampling if restarts <= 1 => Ok(nest_multi_impl(
+                &items, &qty, &sheets, min_sep, &rotations, seed, budget,
+            )),
+            PlacementStrategy::Sampling => Ok(nest_multi_multistart_impl(
                 &items, &qty, &sheets, min_sep, &rotations, seed, budget, restarts,
-            )
-        }
-    });
+            )),
+            PlacementStrategy::Nfp => nest_multi_with_config(
+                &items,
+                &qty,
+                &sheets,
+                &rotations,
+                &NestConfig {
+                    min_sep,
+                    seed,
+                    budget,
+                    restarts,
+                    strategy,
+                },
+            ),
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let per_sheet = solution
         .per_sheet

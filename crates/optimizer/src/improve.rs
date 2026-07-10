@@ -75,10 +75,17 @@ fn compact(layout: &mut Layout, entities: &[Option<Item>]) {
 
 /// Places `item` at `transf` after first sliding it to its bottom-left contact pose — "drop" it into
 /// place (true Left-Bottom-Fill) so it sits flush against existing parts instead of at the loose
-/// sampled position. `transf` must be feasible with `item` not yet in the layout.
-pub(crate) fn place_dropped(layout: &mut Layout, item: &Item, transf: DTransformation) {
+/// sampled position. `transf` must be feasible with `item` not yet in the layout. Returns the
+/// settled pose (the NFP mode's sampling fallback registers it as an obstacle; the sampling
+/// pipeline ignores it).
+pub(crate) fn place_dropped(
+    layout: &mut Layout,
+    item: &Item,
+    transf: DTransformation,
+) -> DTransformation {
     let settled = slide_bottom_left(layout, item, &transf);
     layout.place_item(item, settled);
+    settled
 }
 
 /// The pose `item` settles into when slid toward the bottom-left from `current` (which must be a
