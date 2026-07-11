@@ -268,7 +268,10 @@ fn nfp_max_densify_once_multistart_is_deterministic_and_admits() {
         a.placements.len(),
         k1.placements.len()
     );
-    assert_eq!(a.unplaced.len() + a.placements.len(), qty.iter().sum::<usize>());
+    assert_eq!(
+        a.unplaced.len() + a.placements.len(),
+        qty.iter().sum::<usize>()
+    );
 }
 
 #[test]
