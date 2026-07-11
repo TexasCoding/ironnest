@@ -246,9 +246,23 @@ pub fn ifp_frame_trick(container: &[IPt], b_prime: &[IPt], margin: i64) -> Shape
 
 /// `subject ∖ ⋃ clips` as ONE flat boolean pass over pristine inputs (docs/03 §8 rule 7 — region
 /// queries never re-union snapped output). Subject and clip rings are added with their native
-/// windings; `NonZero` resolves holes on both sides.
+/// windings; `NonZero` resolves holes on both sides. Fully canonicalized (cache / test path).
 #[must_use]
 pub fn difference(subject: &Shapes, clips: &[Vec<Ring>]) -> Shapes {
+    canonicalize_shapes(difference_raw(subject, clips))
+}
+
+/// Query-path difference for the NFP placer (docs/04 1c): same boolean as [`difference`], but only
+/// drops zero-area rings — no Booth rotation / hole / shape sorts. [`crate::nfp::candidates`] only
+/// needs the vertex multiset (it re-sorts by cost and dedups), so the candidate multiset is
+/// byte-identical to the fully-canonicalized path while avoiding O(n²) canonicalization on every
+/// placement query.
+#[must_use]
+pub fn difference_query(subject: &Shapes, clips: &[Vec<Ring>]) -> Shapes {
+    drop_zero_area_shapes(difference_raw(subject, clips))
+}
+
+fn difference_raw(subject: &Shapes, clips: &[Vec<Ring>]) -> Shapes {
     let cap = subject.iter().flatten().map(Vec::len).sum::<usize>()
         + clips.iter().flatten().map(Vec::len).sum::<usize>();
     let mut ov: Overlay<i64> = Overlay::new(cap);
@@ -262,7 +276,19 @@ pub fn difference(subject: &Shapes, clips: &[Vec<Ring>]) -> Shapes {
             ov.add_contour(ring, ShapeType::Clip);
         }
     }
-    canonicalize_shapes(ov.overlay(OverlayRule::Difference, FillRule::NonZero))
+    ov.overlay(OverlayRule::Difference, FillRule::NonZero)
+}
+
+/// Drops zero-area rings/shapes only (exact shoelace). No winding fix / Booth / sorts.
+fn drop_zero_area_shapes(shapes: Vec<Vec<Ring>>) -> Vec<Vec<Ring>> {
+    let mut out = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let rings: Vec<Ring> = shape.into_iter().filter(|r| area2(r) != 0).collect();
+        if !rings.is_empty() {
+            out.push(rings);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

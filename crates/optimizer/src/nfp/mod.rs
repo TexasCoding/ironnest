@@ -35,7 +35,7 @@ use ironnest_geo::Transformation;
 use ironnest_geo::geo_traits::Transformable;
 
 use geom::{IPt, Ring, canonicalize_shapes, quantize, reflect, translate};
-use minkowski::{Shapes, difference, ifp_frame_trick, inflate_box, nfp_pair};
+use minkowski::{Shapes, difference, difference_query, ifp_frame_trick, inflate_box, nfp_pair};
 
 /// Contact backoff □E half-width in grid units (docs/03 §4): initial 16 ≈ 1.5e-5 input units —
 /// ≥ 4× every identified representation-error term, 4 orders below the consumer's part gap, and
@@ -356,8 +356,10 @@ impl NfpCache {
     }
 
     /// The feasible region for `(item_id, rot_idx)` given the placed obstacles: IFP ∖ ⋃ translated
-    /// pair NFPs — ONE flat boolean pass over pristine cached geometry (docs/03 §5.1). Canonical
-    /// output. Empty when the part cannot be placed at this rotation.
+    /// pair NFPs — ONE flat boolean pass over pristine cached geometry (docs/03 §5.1). Query-path
+    /// cleanup only (zero-area drop) — the placer's [`candidates`] re-sorts vertices by cost, so
+    /// full Booth canonicalization is waste on this throwaway region (docs/04 1c). Empty when the
+    /// part cannot be placed at this rotation.
     #[must_use]
     pub fn feasible_region(
         &self,
@@ -389,7 +391,7 @@ impl NfpCache {
         if clips.is_empty() {
             return ifp.clone();
         }
-        difference(ifp, &clips)
+        difference_query(ifp, &clips)
     }
 
     /// Integer LBF loss offsets for `(item_id, rot_idx)`: the uninflated footprint's `(x_max, y_max)`.

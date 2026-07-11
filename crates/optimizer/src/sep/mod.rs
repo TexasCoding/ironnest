@@ -133,14 +133,11 @@ pub fn run_separation(
 /// the container: the shrink makes some placed parts overlap the smaller boundary / each other, and
 /// this pulls the whole arrangement inward to a tighter feasible packing.
 pub fn separate_layout(layout: &mut Layout, entities: &[Option<Item>], prng: &mut Prng) -> bool {
-    // Densify re-packs the whole layout against a tightening boundary. Previously this used a
-    // heavier budget than leftover-insertion (`200×6` vs `SEP_CONFIG`'s `150×4`); measured on the
-    // production Max path (docs/04 §4e), the extra strikes did not buy remnant once NestScore
-    // keep-best + gentle 1% shrinks were in place — they only multiplied wall-clock. Match
-    // [`SEP_CONFIG`] (same samples/descents/strikes as Full leftover sep). All integers — never a
-    // wall clock. Placement-changing vs the old densify budget (re-bless `nfp-max-densify` if it
-    // drifts); K=1 Full/Fast goldens untouched.
-    const DENSIFY_SEP: SepConfig = SEP_CONFIG;
+    // Densify re-packs the whole layout against a tightening boundary. Called many times per Max
+    // nest (1% shrink steps), so per-call cost multiplies hard. Measured (docs/04 §4e A/B):
+    // Full `SEP_CONFIG` / mid-tier budgets held remnant but cost 2–8× this Fast budget; Fast
+    // held max_x/remnant on the cone+square corpus and goldens. All integers — never a wall clock.
+    const DENSIFY_SEP: SepConfig = SEP_CONFIG_FAST;
     let mut tracker = CollisionTracker::new(layout);
     separator::separate(layout, entities, &mut tracker, prng, DENSIFY_SEP)
 }

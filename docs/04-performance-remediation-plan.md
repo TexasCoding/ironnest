@@ -384,22 +384,21 @@ Previously Max K=8 densified every start (~8× densify wall). Densify-once makes
 Full multi-start (~same densify once). Wheel already builds with `--features parallel` so explore
 starts can wall-clock-overlap further on multi-core.
 
-**Follow-up densify speed (same day, still on Max path):**
+**Follow-up densify / NFP speed (same day, still on Max path):**
 
 | lever | result |
 |---|---|
-| NestScore plateau early-stop (`DENSIFY_PLATEAU=5`) | No wall-clock win when score keeps improving until the last feasible step |
-| Align `DENSIFY_SEP` with `SEP_CONFIG` (was 200×6, now 150×4) | **~2× densify wall** (Max w3 K=1: 2570 → **1306 ms**), remnant **held** 56.8 % / max_x 103.6; goldens unchanged |
+| NestScore plateau early-stop (`DENSIFY_PLATEAU=5`) | Safety net; no win when score improves until the last feasible step |
+| Align `DENSIFY_SEP` → `SEP_CONFIG` (was 200×6) | ~2× densify (2570 → 1306 ms), remnant held |
+| Align `DENSIFY_SEP` → **`SEP_CONFIG_FAST`** | **~16× densify** (2570 → **~160 ms** Max K=1), remnant **held** 56.8 % / max_x 103.6; goldens held |
 | 2 % shrink steps (`0.98`) | ~20 % faster but +0.2 max_x — **not shipped** |
+| Pose-only snapshots (0c partial) | Byte-identical; wall within noise on densify-bound packs |
+| Query-path `difference_query` (no Booth canonicalize) | Byte-identical candidate multiset; small construction win under K restarts |
 
-Max w3 K=8 after densify-once + lighter sep: **~1346 ms**, remnant 56.8 %.
+Max w3 K=8 after densify-once + Fast densify sep: **~190 ms**, remnant 56.8 % (vs ~20 s densify-every-start baseline at session start).
 
-**0c partial (same day):** `Layout::save_poses` / `restore_poses` — skip cloning the container on
-every sep/densify/try_insert snapshot (`restore` never reloaded it). Byte-identical (goldens hold);
-wall-clock on densify-bound packs is **within noise** (dominant cost is CDE hazard clone + sample
-work, not the container). Full undo-log still open if clone of dynamic hazards ever shows up hot.
-
-**Still open:** full 0c undo-log; leftover-sep composition under Max for over-sub packs; NFP construction micros.
+**Still open:** full 0c undo-log of CDE hazards; leftover-sep composition under Max for over-sub packs;
+rotation B&B on NFP place; re-seed densify for remnant quality.
 
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 
