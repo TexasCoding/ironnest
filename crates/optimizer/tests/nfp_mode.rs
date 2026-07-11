@@ -8,8 +8,9 @@
 //! alone), and the input-domain error surface.
 
 use ironnest_optimizer::{
-    NestConfig, NestError, PlacementStrategy, Scalar, Sheet, nest_multi_multistart_per_item,
-    nest_multi_with_config, nest_multistart_per_item, nest_with_config,
+    NestConfig, NestError, PlacementStrategy, Scalar, SeparationEffort, Sheet,
+    nest_multi_multistart_per_item, nest_multi_with_config, nest_multistart_per_item,
+    nest_with_config, nest_with_prepared, prepare,
 };
 
 const CARDINAL: [Scalar; 4] = [0.0, 90.0, 180.0, 270.0];
@@ -29,6 +30,7 @@ fn config(strategy: PlacementStrategy, min_sep: Scalar, seed: u64, restarts: usi
         budget: 400,
         restarts,
         strategy,
+        separation_effort: SeparationEffort::Full,
     }
 }
 
@@ -43,6 +45,86 @@ fn nfp_mode_is_byte_deterministic() {
     let b = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
     assert_eq!(a, b, "NFP mode must be byte-identical for the same args");
     assert!(!a.placements.is_empty());
+}
+
+#[test]
+fn prepared_equals_nest_with_config_byte_for_byte() {
+    // Tier 2 (docs/04): prepare + nest_with_prepared must produce byte-identical placements to
+    // nest_with_config with the matching NestConfig — for BOTH strategies, and across multiple
+    // containers reusing one prepared library (the part-in-part reuse contract).
+    let items = vec![rect(13.0, 7.0), rect(10.0, 10.0)];
+    let rots = cardinal_per_item(2);
+    let containers = [rect(50.0, 50.0), rect(41.0, 39.0), rect(60.0, 30.0)];
+    let qtys: [&[usize]; 3] = [&[4, 3], &[3, 2], &[5, 1]];
+
+    for strategy in [PlacementStrategy::Nfp, PlacementStrategy::Sampling] {
+        let min_sep = 0.375;
+        let prepared = prepare(&items, &rots, min_sep, strategy).unwrap();
+        for (container, qty) in containers.iter().zip(qtys) {
+            for (seed, restarts) in [(7u64, 1usize), (3, 2)] {
+                let cfg = NestConfig {
+                    min_sep,
+                    seed,
+                    budget: 400,
+                    restarts,
+                    strategy,
+                    separation_effort: SeparationEffort::Full,
+                };
+                let via_config =
+                    nest_with_config(&items, qty, container, &[], &rots, &cfg).unwrap();
+                let via_prepared = nest_with_prepared(
+                    &prepared,
+                    qty,
+                    container,
+                    &[],
+                    seed,
+                    400,
+                    restarts,
+                    SeparationEffort::Full,
+                )
+                .unwrap();
+                assert_eq!(
+                    via_config, via_prepared,
+                    "prepared reuse must be byte-identical to nest_with_config \
+                     (strategy={strategy:?}, seed={seed}, restarts={restarts})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_fast_effort_matches_config_fast() {
+    // The Fast separation tier flows through the prepared path identically.
+    let items = vec![rect(10.0, 10.0)];
+    let rots = cardinal_per_item(1);
+    let container = rect(25.0, 25.0);
+    let qty = [12usize];
+    let prepared = prepare(&items, &rots, 0.0, PlacementStrategy::Nfp).unwrap();
+    let cfg = NestConfig {
+        min_sep: 0.0,
+        seed: 7,
+        budget: 400,
+        restarts: 1,
+        strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Fast,
+    };
+    let via_config = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
+    let via_prepared = nest_with_prepared(
+        &prepared,
+        &qty,
+        &container,
+        &[],
+        7,
+        400,
+        1,
+        SeparationEffort::Fast,
+    )
+    .unwrap();
+    assert_eq!(
+        via_config, via_prepared,
+        "Fast effort must match through prepared"
+    );
 }
 
 #[test]

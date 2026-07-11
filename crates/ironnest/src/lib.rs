@@ -19,8 +19,8 @@
 
 #[doc(inline)]
 pub use ironnest_optimizer::{
-    MultiSheetSolution, NestConfig, NestError, NestSolution, Placement, PlacementStrategy, Scalar,
-    Sheet, nest, nest_multi, nest_multi_multistart, nest_multi_multistart_per_item,
-    nest_multi_per_item, nest_multi_with_config, nest_multistart, nest_multistart_per_item,
-    nest_per_item, nest_with_config,
+    MultiSheetSolution, NestConfig, NestError, NestSolution, Placement, PlacementStrategy,
+    PreparedParts, Scalar, SeparationEffort, Sheet, nest, nest_multi, nest_multi_multistart,
+    nest_multi_multistart_per_item, nest_multi_per_item, nest_multi_with_config, nest_multistart,
+    nest_multistart_per_item, nest_per_item, nest_with_config, nest_with_prepared, prepare,
 };

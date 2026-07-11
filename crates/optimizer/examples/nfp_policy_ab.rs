@@ -10,7 +10,9 @@
 //! mode (docs/02 §11.2). `start_order_policy` therefore stays strategy-INDEPENDENT. Re-run when
 //! touching the policy. `cargo run -p ironnest-optimizer --release --features parallel --example nfp_policy_ab`
 
-use ironnest_optimizer::{NestConfig, PlacementStrategy, Scalar, nest_with_config};
+use ironnest_optimizer::{
+    NestConfig, PlacementStrategy, Scalar, SeparationEffort, nest_with_config,
+};
 
 fn rect(w: Scalar, h: Scalar) -> Vec<[Scalar; 2]> {
     vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
@@ -39,6 +41,7 @@ fn main() {
             budget: 2000,
             restarts: 8,
             strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Full,
         };
         let sol = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
         let placed_area: Scalar = sol.placements.iter().map(|p| areas[p.item]).sum();

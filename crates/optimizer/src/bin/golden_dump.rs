@@ -23,8 +23,8 @@
 //!   deterministic op history); it is part of the contract, so it is dumped unsorted.
 
 use ironnest_optimizer::{
-    NestConfig, Placement, PlacementStrategy, Scalar, nest, nest_multistart, nest_per_item,
-    nest_with_config,
+    NestConfig, Placement, PlacementStrategy, Scalar, SeparationEffort, nest, nest_multistart,
+    nest_per_item, nest_with_config,
 };
 use std::fmt::Write as _;
 
@@ -300,6 +300,7 @@ fn dump() -> String {
         budget: 400,
         restarts: 1,
         strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Full,
     };
     let per_item = |n: usize| -> Vec<Vec<Scalar>> { (0..n).map(|_| CARDINAL.to_vec()).collect() };
 
@@ -393,6 +394,7 @@ fn dump() -> String {
             budget: 500,
             restarts: 3,
             strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Full,
         },
     )
     .expect("in-domain");
@@ -409,6 +411,47 @@ fn dump() -> String {
         &nfp_cfg(1.0, 8),
     )
     .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Fast separation tier (`SeparationEffort::Fast`, perf Tier 0, docs/04) — a DELIBERATELY
+    // placement-changing result vs `Full`, pinned into the cross-platform byte-identity contract on
+    // its own terms (the pure-integer NFP construction + the seeded, fixed-budget separator are as
+    // deterministic under the reduced Fast budget as under Full). Two cases pin the two Fast branches:
+    //
+    // (a) reduced-budget separator: 12 squares of 100 into a 25×25 = 625 sheet — only 4 fit
+    //     geometrically (2×2 in 20×20), so the 8 leftovers each run the REDUCED per-insert separator
+    //     budget (SEP_CONFIG_FAST / SEED_SAMPLES_FAST) and fail. Placed area (400) stays below the
+    //     container (625), so the area-skip does NOT fire here — this case locks the Fast PRNG path.
+    writeln!(out, "# nfp-fast-reduced-budget").unwrap();
+    let fast_cfg = |container_side: Scalar, qty: usize| {
+        (
+            vec![rect(10.0, 10.0)],
+            vec![qty],
+            rect(container_side, container_side),
+        )
+    };
+    let (items, q, cont) = fast_cfg(25.0, 12);
+    let nfp_fast = |seed: u64| NestConfig {
+        min_sep: 0.0,
+        seed,
+        budget: 400,
+        restarts: 1,
+        strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Fast,
+    };
+    let sol =
+        nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // (b) area-conservation hopeless-skip: 12 squares of 100 into a 30.01×30.01 ≈ 900.6 sheet — the
+    //     0.01 slack lets the □E-backoff contact placement seat all 9 (perfect 3×3 grid, area 900), so
+    //     the 3 leftovers each trip the area-skip (900 + 100 > 900.6) and are dropped WITHOUT running
+    //     the separator. Locks the sound Tier 0a skip path. (An exact 30.0 sheet seats only 4 — the
+    //     backoff denies 3-in-a-row — which is why contact-columns above also uses 30.01.)
+    writeln!(out, "# nfp-fast-area-skip").unwrap();
+    let (items, q, cont) = fast_cfg(30.01, 12);
+    let sol =
+        nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
     write_solution(&mut out, &sol.placements, &sol.unplaced);
 
     out

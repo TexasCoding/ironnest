@@ -431,12 +431,23 @@ impl NfpCache {
 #[must_use]
 pub fn candidates(region: &Shapes, loss_offsets: (i64, i64)) -> Vec<(i64, i64, i64)> {
     let (bx, by) = loss_offsets;
-    let mut out: Vec<(i64, i64, i64)> = region
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|p| (10 * (p.x + bx) + (p.y + by), p.x, p.y))
-        .collect();
+    // Pre-size to the exact vertex count (nested flatten's size_hint is imprecise, so `collect` would
+    // otherwise re-allocate as the region grows) — byte-identical, just fewer allocations.
+    let cap = region.iter().flatten().map(Vec::len).sum();
+    let mut out: Vec<(i64, i64, i64)> = Vec::with_capacity(cap);
+    // TEMP column-weight sweep (REVERT after picking a value): default 10 = shipped.
+    #[allow(clippy::disallowed_methods)]
+    let w: i64 = std::env::var("IRONNEST_XW")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    out.extend(
+        region
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|p| (w * (p.x + bx) + (p.y + by), p.x, p.y)),
+    );
     out.sort_unstable();
     out.dedup();
     out

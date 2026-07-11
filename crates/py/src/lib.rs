@@ -12,10 +12,11 @@
 //! byte-identical, cross-platform-reproducible output (proven by the Phase-3 golden).
 
 use ironnest_core::{
-    NestConfig, PlacementStrategy, Sheet,
+    NestConfig, PlacementStrategy, PreparedParts, SeparationEffort, Sheet,
     nest_multi_multistart_per_item as nest_multi_multistart_impl,
     nest_multi_per_item as nest_multi_impl, nest_multi_with_config,
     nest_multistart_per_item as nest_multistart_impl, nest_per_item as nest_impl, nest_with_config,
+    nest_with_prepared, prepare as core_prepare,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -129,6 +130,22 @@ fn parse_strategy(strategy: &str) -> PyResult<PlacementStrategy> {
     }
 }
 
+/// Parses the `separation_effort` kwarg: `"full"` (the shipped, byte-identical separation tail — the
+/// default) or `"fast"` (prune provably-hopeless separation attempts + run a reduced per-insert budget;
+/// far faster on over-subscribed packs at the cost of a **deliberately different, still-feasible**
+/// layout — the engine re-validates nothing, but the consumer does). Raises `ValueError` otherwise —
+/// never a silent fallback (a placement-changing knob must fail loudly).
+fn parse_separation_effort(effort: &str) -> PyResult<SeparationEffort> {
+    match effort {
+        "full" => Ok(SeparationEffort::Full),
+        "fast" => Ok(SeparationEffort::Fast),
+        "max" => Ok(SeparationEffort::Max),
+        other => Err(PyValueError::new_err(format!(
+            "separation_effort must be \"full\", \"fast\", or \"max\", got \"{other}\""
+        ))),
+    }
+}
+
 /// Nest `items` (one outline per part type, each `[[x, y], …]` in item-local coordinates) into a
 /// single irregular `container` outline.
 ///
@@ -183,6 +200,17 @@ fn parse_strategy(strategy: &str) -> PyResult<PlacementStrategy> {
 ///     the single-start nest. Higher values trade run time (≈ linear in ``restarts``) for packing
 ///     density on heterogeneous parts, where a single greedy construction lands in a seed-dependent
 ///     basin. Still fully cross-platform byte-identical for the same arguments.
+/// separation_effort : str, optional
+///     How hard the post-construction separation search tries to place the leftovers. On an
+///     **over-subscribed** job (more parts requested than fit) this tail dominates the run time.
+///
+///     * ``"full"`` (default) — attempt every leftover at the full separator budget. **Byte-identical
+///       to every prior release.**
+///     * ``"fast"`` — skip provably-hopeless attempts (area conservation) and run a reduced per-insert
+///       budget. Much faster on over-subscribed jobs, at the cost of a **deliberately different**
+///       (but still fully feasible) layout — it is a distinct, still cross-platform byte-identical
+///       result, not the ``"full"`` one. Recommended when the caller re-validates every layout and
+///       cares about wall-clock. Raises ``ValueError`` on any other value.
 ///
 /// Returns
 /// -------
@@ -193,7 +221,7 @@ fn parse_strategy(strategy: &str) -> PyResult<PlacementStrategy> {
 ///
 /// The same arguments always produce a byte-identical result.
 #[pyfunction]
-#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1, strategy="sampling"))]
+#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full"))]
 #[allow(clippy::needless_pass_by_value)] // PyO3 marshals owned Vecs out of the Python objects
 #[allow(clippy::too_many_arguments)] // injected `py` GIL token + the oracle's input surface (mirrors the Rust API)
 fn nest(
@@ -208,6 +236,7 @@ fn nest(
     budget: u64,
     restarts: usize,
     strategy: &str,
+    separation_effort: &str,
 ) -> PyResult<(Vec<PyPlacement>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -222,6 +251,7 @@ fn nest(
     // `Vec<Vec<f64>>` the `Ungil` solve closure can take by reference.
     let rotations = parse_rotations(&rotations, items.len())?;
     let strategy = parse_strategy(strategy)?;
+    let effort = parse_separation_effort(separation_effort)?;
 
     // Release the GIL for the (synchronous, potentially long) solve so the caller's other Python
     // threads keep running — without this a worker-thread nest freezes the whole interpreter: the
@@ -232,16 +262,25 @@ fn nest(
     // stays byte-identical.
     let solution = py
         .detach(|| {
-            // Sampling keeps the historical branches byte-for-byte; NFP routes through the config
-            // entry point (docs/03). Both honour the determinism contract.
+            // With the DEFAULT separation effort (`Full`), Sampling keeps the historical branches
+            // byte-for-byte and NFP routes through the config entry point (docs/03) — every existing
+            // golden holds. A non-default `separation_effort` is placement-changing, so it routes
+            // through the config path for BOTH strategies (nest_with_config handles Sampling too).
             match strategy {
-                PlacementStrategy::Sampling if restarts <= 1 => Ok(nest_impl(
-                    &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
-                )),
-                PlacementStrategy::Sampling => Ok(nest_multistart_impl(
-                    &items, &qty, &container, &holes, min_sep, &rotations, seed, budget, restarts,
-                )),
-                PlacementStrategy::Nfp => nest_with_config(
+                PlacementStrategy::Sampling
+                    if effort == SeparationEffort::Full && restarts <= 1 =>
+                {
+                    Ok(nest_impl(
+                        &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
+                    ))
+                }
+                PlacementStrategy::Sampling if effort == SeparationEffort::Full => {
+                    Ok(nest_multistart_impl(
+                        &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
+                        restarts,
+                    ))
+                }
+                _ => nest_with_config(
                     &items,
                     &qty,
                     &container,
@@ -253,6 +292,7 @@ fn nest(
                         budget,
                         restarts,
                         strategy,
+                        separation_effort: effort,
                     },
                 ),
             }
@@ -293,7 +333,7 @@ fn nest(
 /// Each sheet is nested with a seed derived deterministically from `seed`, so the result is
 /// byte-identical for the same arguments.
 #[pyfunction]
-#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1, strategy="sampling"))]
+#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full"))]
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::too_many_arguments)] // `py` is the injected GIL token (not an oracle input); the rest are the oracle's input surface
 fn nest_multi(
@@ -307,6 +347,7 @@ fn nest_multi(
     budget: u64,
     restarts: usize,
     strategy: &str,
+    separation_effort: &str,
 ) -> PyResult<(Vec<Vec<PyPlacement>>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -320,6 +361,7 @@ fn nest_multi(
     // note in `nest`.
     let rotations = parse_rotations(&rotations, items.len())?;
     let strategy = parse_strategy(strategy)?;
+    let effort = parse_separation_effort(separation_effort)?;
 
     let sheets: Vec<Sheet> = sheets
         .into_iter()
@@ -327,17 +369,20 @@ fn nest_multi(
         .collect();
 
     // Release the GIL for the solve — see the note in `nest` for the why and the safety argument.
-    // `restarts <= 1` is the historical single-start spill; `> 1` packs each sheet best-of-K. Both
-    // honour the determinism contract.
+    // `restarts <= 1` is the historical single-start spill; `> 1` packs each sheet best-of-K. A
+    // non-default `separation_effort` is placement-changing and routes through the config path for
+    // both strategies (the `Full` default keeps the historical branches byte-for-byte).
     let solution = py
         .detach(|| match strategy {
-            PlacementStrategy::Sampling if restarts <= 1 => Ok(nest_multi_impl(
-                &items, &qty, &sheets, min_sep, &rotations, seed, budget,
-            )),
-            PlacementStrategy::Sampling => Ok(nest_multi_multistart_impl(
-                &items, &qty, &sheets, min_sep, &rotations, seed, budget, restarts,
-            )),
-            PlacementStrategy::Nfp => nest_multi_with_config(
+            PlacementStrategy::Sampling if effort == SeparationEffort::Full && restarts <= 1 => Ok(
+                nest_multi_impl(&items, &qty, &sheets, min_sep, &rotations, seed, budget),
+            ),
+            PlacementStrategy::Sampling if effort == SeparationEffort::Full => {
+                Ok(nest_multi_multistart_impl(
+                    &items, &qty, &sheets, min_sep, &rotations, seed, budget, restarts,
+                ))
+            }
+            _ => nest_multi_with_config(
                 &items,
                 &qty,
                 &sheets,
@@ -348,6 +393,7 @@ fn nest_multi(
                     budget,
                     restarts,
                     strategy,
+                    separation_effort: effort,
                 },
             ),
         })
@@ -367,6 +413,122 @@ fn nest_multi(
     Ok((per_sheet, solution.unplaced))
 }
 
+/// A pre-imported, container-independent part library reusable across many [`PreparedParts::nest`]
+/// calls (the "part-in-part" workload — one part set nested into many parent shapes). Built once by
+/// [`prepare`], it holds the imported items and, for ``strategy="nfp"``, the O((P·R)²) pairwise NFP
+/// table — so nesting the same parts into ``M`` containers pays that precompute **once** instead of
+/// ``M`` times (docs/04 Tier 2). ``prepared.nest(...)`` is byte-identical to the equivalent
+/// ``ironnest.nest(...)`` call.
+///
+/// Immutable (``frozen``): safe to hold and reuse across calls and threads.
+#[pyclass(frozen, name = "PreparedParts")]
+struct PyPreparedParts {
+    inner: PreparedParts,
+    /// The prepared item-type count, for validating each ``nest`` call's ``qty``.
+    n_items: usize,
+    min_sep: f64,
+}
+
+#[pymethods]
+impl PyPreparedParts {
+    /// Nest this prepared part library into one ``container`` (with ``holes``). ``qty``, the
+    /// container, ``seed``, ``budget``, ``restarts`` and ``separation_effort`` are per call — the
+    /// heavy container-independent precompute is reused. ``min_sep`` and ``strategy`` were fixed at
+    /// [`prepare`] time. Returns ``(placements, unplaced)`` exactly as [`nest`].
+    #[pyo3(signature = (qty, container, holes, seed, budget, restarts=1, separation_effort="full"))]
+    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::too_many_arguments)]
+    fn nest(
+        &self,
+        py: Python<'_>,
+        qty: Vec<usize>,
+        container: Vec<[f64; 2]>,
+        holes: Vec<Vec<[f64; 2]>>,
+        seed: u64,
+        budget: u64,
+        restarts: usize,
+        separation_effort: &str,
+    ) -> PyResult<(Vec<PyPlacement>, Vec<usize>)> {
+        if qty.len() != self.n_items {
+            return Err(PyValueError::new_err(format!(
+                "qty ({}) must match the prepared item count ({})",
+                qty.len(),
+                self.n_items
+            )));
+        }
+        let effort = parse_separation_effort(separation_effort)?;
+        // Release the GIL for the solve — same rationale/safety as `nest` (owned Send inputs, plain
+        // data out, no threads inside the solve).
+        let solution = py
+            .detach(|| {
+                nest_with_prepared(
+                    &self.inner,
+                    &qty,
+                    &container,
+                    &holes,
+                    seed,
+                    budget,
+                    restarts,
+                    effort,
+                )
+            })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let placements = solution
+            .placements
+            .iter()
+            .map(|p| (p.item, p.x, p.y, p.rotation_deg))
+            .collect();
+        Ok((placements, solution.unplaced))
+    }
+
+    /// The separation offset the parts were imported with (containers passed to ``nest`` reuse it).
+    #[getter]
+    fn min_sep(&self) -> f64 {
+        self.min_sep
+    }
+}
+
+/// Pre-import a part library for reuse across many containers (docs/04 Tier 2).
+///
+/// Parameters
+/// ----------
+/// items : list[list[tuple[float, float]]]
+///     One polygon outline per item *type*, as in :func:`nest`.
+/// rotations : list[float] | list[list[float]]
+///     Allowed orientations, uniform or per-item — parsed exactly as :func:`nest`.
+/// min_sep : float
+///     Minimum separation, fixed for every ``nest`` call off this handle (a container nested with a
+///     different gap would not match the parts' footprints).
+/// strategy : str, optional
+///     ``"nfp"`` (default here — reuse pays off most for NFP, which builds the O(P²) pairwise table)
+///     or ``"sampling"``. Must match the intent of subsequent ``nest`` calls.
+///
+/// Returns
+/// -------
+/// PreparedParts
+///     A handle whose ``nest(qty, container, holes, seed, budget, restarts=1,
+///     separation_effort="full")`` method nests into one container, reusing the precompute.
+#[pyfunction]
+#[pyo3(signature = (items, rotations, min_sep, strategy="nfp"))]
+#[allow(clippy::needless_pass_by_value)]
+fn prepare(
+    items: Vec<Vec<[f64; 2]>>,
+    rotations: Bound<'_, PyAny>,
+    min_sep: f64,
+    strategy: &str,
+) -> PyResult<PyPreparedParts> {
+    let n_items = items.len();
+    let rotations = parse_rotations(&rotations, n_items)?;
+    let strategy = parse_strategy(strategy)?;
+    let inner = core_prepare(&items, &rotations, min_sep, strategy)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyPreparedParts {
+        inner,
+        n_items,
+        min_sep,
+    })
+}
+
 /// The `ironnest` Python module. (The function name must match `[lib] name` for the abi3
 /// `PyInit_ironnest` symbol.)
 #[pymodule]
@@ -384,5 +546,7 @@ fn ironnest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(nest, m)?)?;
     m.add_function(wrap_pyfunction!(nest_multi, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare, m)?)?;
+    m.add_class::<PyPreparedParts>()?;
     Ok(())
 }

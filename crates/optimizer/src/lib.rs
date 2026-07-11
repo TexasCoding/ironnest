@@ -105,6 +105,11 @@ pub struct MultiSheetSolution {
 }
 
 /// The collision-detection configuration. Mirrors `lbf`'s reference defaults; internal for 2a.
+///
+/// `quadtree_depth`/`cd_threshold` are acceleration-only (they change neither the collision boolean
+/// nor the collected hazard set → byte-identical placements). A wall-clock sweep of depth ∈ {4..8} ×
+/// `cd_threshold` ∈ {8,16,32} on sep-heavy NFP packs (perf Tier 1b, docs/04 §4) found these defaults
+/// already near-optimal (variation within best-of-2 noise; depth ≥ 7 is slower), so they are kept.
 fn default_cde_config() -> CDEConfig {
     CDEConfig {
         quadtree_depth: 5,
@@ -391,6 +396,7 @@ pub fn multistart_start(
         starts,
         PlacementStrategy::Sampling,
         None,
+        SeparationEffort::Full,
     )
 }
 
@@ -408,6 +414,7 @@ fn multistart_start_imported(
     starts: u64,
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
+    effort: SeparationEffort,
 ) -> NestSolution {
     nest_core_imported(
         problem,
@@ -417,6 +424,7 @@ fn multistart_start_imported(
         start_order_policy(k, starts),
         strategy,
         nfp_cache,
+        effort,
     )
 }
 
@@ -433,6 +441,32 @@ pub enum PlacementStrategy {
     Nfp,
 }
 
+/// How hard the post-construction separation tail (`sep::run_separation`) tries on the still-unplaced
+/// parts. The separation tail dominates the wall-clock on **over-subscribed** packs — it runs the full
+/// GLS separator on each unplaced part, most of which cannot be made to fit (docs/04). `Fast` prunes
+/// that waste, at the cost of a **deliberately different (re-blessed) placement** — it is PRNG-coupled,
+/// so it changes the layout, not just the speed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeparationEffort {
+    /// The shipped behavior: attempt every unplaced part at the full separator budget. **The default —
+    /// byte-identical to every prior release** (the committed cross-platform golden runs this).
+    #[default]
+    Full,
+    /// Prune provably-hopeless separation attempts by an **area-conservation** necessary condition: if
+    /// the placed CD-footprint area plus the candidate's CD-footprint area already exceeds the
+    /// container's CD area, no collision-free arrangement can exist (disjoint footprints inside a
+    /// region sum to ≤ its area), so the separator *must* fail — skip it. Sound (never skips a
+    /// placeable part), but **placement-changing**: a skipped attempt no longer draws from the shared
+    /// PRNG stream, so subsequently-attempted parts shift. Opt-in; has its own golden.
+    Fast,
+    /// `Full` PLUS a **densification / compaction** pass (docs/04 Tier D): after the normal tail, the
+    /// sheet is repeatedly shrunk toward its corner and the whole layout re-separated (the GLS
+    /// separator moves every placed part and samples its rotations), pulling the arrangement inward to
+    /// close inter-part gaps; freed space is then re-filled. Highest density, highest cost. Strictly
+    /// placement-changing (it *rearranges* a feasible layout); opt-in.
+    Max,
+}
+
 /// Configuration for [`nest_with_config`] — the consolidation point for run knobs (docs/03 §7).
 /// All fields carry their [`nest`] / [`nest_multistart`] meanings.
 #[derive(Clone, Debug)]
@@ -443,6 +477,10 @@ pub struct NestConfig {
     /// Best-of-K multi-start count (clamped to ≥ 1; `1` = a single canonical start).
     pub restarts: usize,
     pub strategy: PlacementStrategy,
+    /// Separation-tail effort (see [`SeparationEffort`]); [`SeparationEffort::Full`] preserves the
+    /// byte-identical shipped behavior. Added with a `Default` so existing `NestConfig { .. }`
+    /// literals need `..Default::default()` — or set it explicitly.
+    pub separation_effort: SeparationEffort,
 }
 
 /// Errors from the strategy-bearing entry points. The sampling paths are infallible (malformed
@@ -537,6 +575,7 @@ pub fn nest_with_config(
         &areas,
         config.strategy,
         cache.as_ref(),
+        config.separation_effort,
     );
     let mut best: Option<(NestSolution, Scalar)> = None;
     for (sol, area) in runs {
@@ -631,6 +670,7 @@ pub fn nest_multi_with_config(
             &areas,
             config.strategy,
             cache.as_ref(),
+            config.separation_effort,
         );
         let mut best: Option<(NestSolution, Scalar)> = None;
         for (sol, area) in runs {
@@ -666,6 +706,171 @@ pub fn nest_multi_with_config(
     })
 }
 
+/// A pre-imported, container-INDEPENDENT part library, reusable across many [`nest_with_prepared`]
+/// calls with different containers (the "part-in-part" workload: one part set nested into many
+/// parent shapes). Built ONCE by [`prepare`], it holds the imported item entities (with CDE
+/// surrogates) and — for [`PlacementStrategy::Nfp`] — the shared `Arc<PartsGeometry>`: the eager
+/// O((P·R)²) pairwise NFP table (docs/03 §6, docs/04 Tier 2). A plain per-call `nest()` rebuilds all
+/// of this every time; a workflow that nests the same parts into `M` containers pays the precompute
+/// once instead of `M` times.
+///
+/// Byte-identity: import is a pure function of `(items, rotations, min_sep)` and `PartsGeometry` is
+/// container-independent (the exact property [`nest_multi_with_config`] already relies on to share it
+/// across sheets), so `prepare` + `nest_with_prepared` produces the SAME placements as
+/// [`nest_with_config`] with the matching [`NestConfig`] — locked by a test. Immutable after build;
+/// `Item`/`PartsGeometry` are `Send + Sync`, so a `&PreparedParts` shares across the sanctioned
+/// multi-start threads exactly like `&Problem`.
+pub struct PreparedParts {
+    entities: Vec<Option<Item>>,
+    rotations_deg: Vec<Vec<Scalar>>,
+    rotations_rad: Vec<Vec<Scalar>>,
+    /// Original-outline areas, for the multi-start keep-best reduction.
+    areas: Vec<Scalar>,
+    /// The separation offset the entities were imported with — a container imported for reuse MUST use
+    /// the same `min_sep`, or its footprints would not match the parts. Captured here so the caller
+    /// cannot silently desync it.
+    min_sep: Scalar,
+    strategy: PlacementStrategy,
+    /// `Some` iff `strategy == Nfp`: the shared container-independent NFP geometry.
+    parts: Option<std::sync::Arc<nfp::PartsGeometry>>,
+}
+
+/// Pre-imports a part library for reuse across containers (docs/04 Tier 2). `min_sep` and `strategy`
+/// are fixed here (they determine the container-independent precompute); `seed` / `budget` /
+/// `restarts` / `separation_effort` / `qty` / the container are chosen per [`nest_with_prepared`]
+/// call. `rotations_deg` uses the per-item [`nest_per_item`] semantics (one set per item type, or a
+/// single broadcast set — the caller flattens as for [`nest_with_config`]).
+///
+/// # Errors
+/// [`NestError::NfpInputDomain`] iff `strategy == Nfp` and the scaled part coordinates exceed the
+/// integer domain gate (the container side is re-checked per call in [`nest_with_prepared`]).
+pub fn prepare(
+    items: &[Vec<[Scalar; 2]>],
+    rotations_deg: &[Vec<Scalar>],
+    min_sep: Scalar,
+    strategy: PlacementStrategy,
+) -> Result<PreparedParts, NestError> {
+    assert_eq!(
+        items.len(),
+        rotations_deg.len(),
+        "items and per-item rotations must be the same length"
+    );
+    let importer = make_importer(min_sep);
+    let (rotations_deg_per_item, rotations_rad) = normalize_rotations(rotations_deg);
+    let entities = import_entities(&importer, items, &rotations_deg_per_item);
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
+    let parts = match strategy {
+        PlacementStrategy::Sampling => None,
+        PlacementStrategy::Nfp => Some(std::sync::Arc::new(nfp::PartsGeometry::build(
+            &entities,
+            &rotations_deg_per_item,
+            &rotations_rad,
+        )?)),
+    };
+    Ok(PreparedParts {
+        entities,
+        rotations_deg: rotations_deg_per_item,
+        rotations_rad,
+        areas,
+        min_sep,
+        strategy,
+        parts,
+    })
+}
+
+/// Nests a [`prepare`]d part library into one `container` (with `holes`), reusing the pre-built
+/// entities + pairwise NFP table. Byte-identical to [`nest_with_config`] with a matching
+/// [`NestConfig`] (`min_sep`/`strategy` from `prepared`, the rest from here) — the reuse just moves
+/// the container-independent precompute out of the per-call hot path (docs/04 Tier 2).
+///
+/// `qty` is per call (`qty.len()` must equal the prepared item count), so the same library can fill
+/// containers with different demand.
+///
+/// # Errors
+/// [`NestError::NfpInputDomain`] iff `strategy == Nfp` and this container exceeds the integer domain
+/// gate.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_with_prepared(
+    prepared: &PreparedParts,
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    seed: u64,
+    budget: u64,
+    restarts: usize,
+    separation_effort: SeparationEffort,
+) -> Result<NestSolution, NestError> {
+    assert_eq!(
+        prepared.entities.len(),
+        qty.len(),
+        "prepared item count and qty must be the same length"
+    );
+    let starts = restarts.max(1);
+
+    // Import ONLY the container (with holes), with an importer configured identically to the one that
+    // imported the parts — a pure function of `(container, holes, min_sep)`, so it matches what
+    // `import_problem` would have produced.
+    let importer = make_importer(prepared.min_sep);
+    let container_outline = container.to_vec();
+    let holes_vec = holes.to_vec();
+    let Some(container) = import_container_with_holes(&importer, container, holes) else {
+        return Ok(NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        });
+    };
+
+    // Rebuild the `Problem` view over the shared entities. The clone is Arc-cheap (Item wraps
+    // `Arc<SPolygon>`) and runs ONCE per container, not per start — negligible against the O(P²) table
+    // it lets us skip.
+    let problem = Problem {
+        entities: prepared.entities.clone(),
+        container,
+        rotations_deg: prepared.rotations_deg.clone(),
+        rotations_rad: prepared.rotations_rad.clone(),
+        container_outline,
+        holes: holes_vec,
+        min_sep: prepared.min_sep,
+    };
+
+    // Reassemble only this container's IFPs over the shared parts (the per-sheet step
+    // `nest_multi_with_config` already does — here across calls).
+    let cache = match prepared.strategy {
+        PlacementStrategy::Sampling => None,
+        PlacementStrategy::Nfp => Some(nfp::NfpCache::assemble(
+            prepared
+                .parts
+                .clone()
+                .expect("NFP-prepared parts always carry PartsGeometry"),
+            &problem.container,
+        )?),
+    };
+
+    let runs = run_starts_with(
+        &problem,
+        qty,
+        seed,
+        budget,
+        starts,
+        &prepared.areas,
+        prepared.strategy,
+        cache.as_ref(),
+        separation_effort,
+    );
+    let mut best: Option<(NestSolution, Scalar)> = None;
+    for (sol, area) in runs {
+        let better = best
+            .as_ref()
+            .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
+        if better {
+            best = Some((sol, area));
+        }
+    }
+    Ok(best
+        .expect("restarts is clamped to >= 1, so at least one solution is produced")
+        .0)
+}
+
 /// The imported, placement-ready problem (the N1a import hoist — docs/03 §6): items, container,
 /// and normalized rotation sets, built ONCE per public call by [`import_problem`] and shared
 /// read-only by every multi-start start (and, later, the NFP cache precompute). Import is a pure
@@ -679,48 +884,59 @@ struct Problem {
     container: Container,
     rotations_deg: Vec<Vec<Scalar>>,
     rotations_rad: Vec<Vec<Scalar>>,
+    /// The raw container outline + holes + separation, kept so the densification pass
+    /// (`SeparationEffort::Max`) can build *shrunk* containers to create compaction pressure.
+    container_outline: Vec<[Scalar; 2]>,
+    holes: Vec<Vec<[Scalar; 2]>>,
+    min_sep: Scalar,
 }
 
-/// Imports items + container (with holes) into a [`Problem`]. Returns `None` iff the container (or
-/// an in-bounds hole) is malformed — the caller then places nothing (conservative — never silently
-/// place into an intended keep-out).
-fn import_problem(
-    items: &[Vec<[Scalar; 2]>],
-    container: &[[Scalar; 2]],
-    holes: &[Vec<[Scalar; 2]>],
-    min_sep: Scalar,
-    rotations_deg: &[Vec<Scalar>],
-) -> Option<Problem> {
+/// The [`Importer`] configured for `min_sep` (default CDE config + auto collision-footprint
+/// decimation). Single definition shared by [`import_problem`] and [`prepare`] so items and
+/// containers import identically regardless of which entry point built them.
+///
+/// Auto decimation is enabled whenever a separation is requested (`min_sep == 0` needs no offset and
+/// so no superset margin). Applied symmetrically to every imported hazard — items (Inflate), the
+/// container boundary and holes (Deflate/Inflate) — but only takes effect on HIGH-VERTEX shapes
+/// (`convert_to_internal` gates per-shape on `DECIMATION_MIN_VERTICES`), so simple parts and
+/// axis-aligned sheets keep the exact offset path (and the determinism golden) unchanged.
+fn make_importer(min_sep: Scalar) -> Importer {
     let cde_config = default_cde_config();
     let min_item_separation = (min_sep > 0.0).then_some(min_sep);
     let mut importer = Importer::new(cde_config, None, min_item_separation, None);
-    // Auto collision-footprint decimation: enabled whenever a separation is requested (`min_sep == 0`
-    // needs no offset and so no superset margin). Applied symmetrically to every imported hazard —
-    // items (Inflate), the container boundary and holes (Deflate/Inflate) — but only takes effect on
-    // HIGH-VERTEX shapes; `convert_to_internal` gates per-shape on `DECIMATION_MIN_VERTICES`, so simple
-    // parts and axis-aligned sheets keep the exact offset path (and the determinism golden) unchanged.
     importer.shape_modify_config.collision_decimation =
         (min_sep > 0.0).then_some(min_sep * DECIMATION_TOL_FRACTION);
+    importer
+}
 
-    // Per-item rotations: degrees for the importer's metadata, radians for our sampler. An empty set
-    // for an item ⇒ `{0}` (no rotation) — the same normalization the single-set path applies, now
-    // applied independently per item type.
-    let rotations_deg_per_item: Vec<Vec<Scalar>> = rotations_deg
+/// Normalizes per-item rotations into `(degrees, radians)`: an empty set for an item ⇒ `{0}` (no
+/// rotation), applied independently per item type. Degrees drive the importer metadata / exact-
+/// cardinal path, radians the sampler and libm path.
+fn normalize_rotations(rotations_deg: &[Vec<Scalar>]) -> (Vec<Vec<Scalar>>, Vec<Vec<Scalar>>) {
+    let deg: Vec<Vec<Scalar>> = rotations_deg
         .iter()
         .map(|r| if r.is_empty() { vec![0.0] } else { r.clone() })
         .collect();
-    let rotations_rad: Vec<Vec<Scalar>> = rotations_deg_per_item
+    let rad: Vec<Vec<Scalar>> = deg
         .iter()
         .map(|r| r.iter().map(|d| d.to_radians()).collect())
         .collect();
+    (deg, rad)
+}
 
-    let container = import_container_with_holes(&importer, container, holes)?;
-
-    // Import items. A malformed item ⇒ that whole type is unplaced. High-vertex curved parts get
-    // their collision footprint decimated by the importer's `collision_decimation` (gated per-shape in
-    // `convert_to_internal`); `shape_orig` — which drives the reported placement frame — is always the
-    // untouched original outline. Each item carries its own `allowed_orientations`, so the separation
-    // search (which reads `item.allowed_rotation`) honours the per-item set automatically.
+/// Imports the item entities (with surrogates) — the CONTAINER-INDEPENDENT half of an import. A
+/// malformed item ⇒ that whole type is unplaced (`None`). High-vertex curved parts get their
+/// collision footprint decimated by the importer's `collision_decimation`; `shape_orig` (which drives
+/// the reported placement frame) is always the untouched original outline. Each item carries its own
+/// `allowed_orientations`, so the separation search honours the per-item set automatically.
+///
+/// `import_item` takes `&self`, so this is a pure function of `(importer config, items, rotations)` —
+/// which is exactly why [`prepare`] can run it once and reuse the result across containers.
+fn import_entities(
+    importer: &Importer,
+    items: &[Vec<[Scalar; 2]>],
+    rotations_deg_per_item: &[Vec<Scalar>],
+) -> Vec<Option<Item>> {
     let mut entities: Vec<Option<Item>> = Vec::with_capacity(items.len());
     for (i, outline) in items.iter().enumerate() {
         let ext_item = ExtItem {
@@ -731,12 +947,34 @@ fn import_problem(
         };
         entities.push(importer.import_item(&ext_item).ok());
     }
+    entities
+}
 
+/// Imports items + container (with holes) into a [`Problem`]. Returns `None` iff the container (or
+/// an in-bounds hole) is malformed — the caller then places nothing (conservative — never silently
+/// place into an intended keep-out). Byte-identical to the pre-refactor inline version: the same
+/// importer config, the same container-then-items order over an `&self` importer.
+fn import_problem(
+    items: &[Vec<[Scalar; 2]>],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    min_sep: Scalar,
+    rotations_deg: &[Vec<Scalar>],
+) -> Option<Problem> {
+    let importer = make_importer(min_sep);
+    let (rotations_deg_per_item, rotations_rad) = normalize_rotations(rotations_deg);
+    let container_outline = container.to_vec();
+    let holes_vec = holes.to_vec();
+    let container = import_container_with_holes(&importer, container, holes)?;
+    let entities = import_entities(&importer, items, &rotations_deg_per_item);
     Some(Problem {
         entities,
         container,
         rotations_deg: rotations_deg_per_item,
         rotations_rad,
+        container_outline,
+        holes: holes_vec,
+        min_sep,
     })
 }
 
@@ -779,6 +1017,7 @@ fn nest_core(
         insertion_order,
         PlacementStrategy::Sampling,
         None,
+        SeparationEffort::Full,
     )
 }
 
@@ -786,7 +1025,7 @@ fn nest_core(
 /// work. Byte-identical to the pre-hoist `nest_core` for the same inputs (Sampling strategy).
 /// Under [`PlacementStrategy::Nfp`] the constructive phase is the NFP placer (docs/03 §5) over the
 /// shared prebuilt `nfp_cache`; the separation tail runs unchanged in both modes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn nest_core_imported(
     problem: &Problem,
     qty: &[usize],
@@ -795,12 +1034,14 @@ fn nest_core_imported(
     insertion_order: InsertionOrder,
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
+    effort: SeparationEffort,
 ) -> NestSolution {
     let Problem {
         entities,
         container,
         rotations_deg: _,
         rotations_rad: rotations_rad_per_item,
+        ..
     } = problem;
     let items_len = entities.len();
 
@@ -900,14 +1141,26 @@ fn nest_core_imported(
         qty,
         &mut prng,
         &mut placed_per_type,
+        effort,
     );
 
-    // NOTE(2026-07-09): a compression phase (sparrow's compress loop as a stepping virtual-wall
-    // keep-out + re-separate + refill) was implemented here, measured, and REVERTED: zero density
-    // change on every probe (rect/brick/pentagon/mixed/L-sheet, all seeds) at 2–3.5× the runtime.
-    // Mechanism: in a fixed bin, `sep::try_insert` already seeds each unplaced part at its
-    // lowest-overlap pose and lets the GLS move every neighbour — a part-sized, perfectly-targeted
-    // squeeze — so an untargeted global wall squeeze is subsumed. See docs/02 §11.2.
+    // Densification (`SeparationEffort::Max`, docs/04 Tier D): a REVISED compaction. An earlier
+    // wall-squeeze keep-out was reverted (docs/02 §11.2, zero gain on rect/brick/pentagon/mixed) —
+    // but it was measured on rotation-invariant / no-slack cases. This version shrinks the actual
+    // container and re-separates the WHOLE layout (moving already-placed parts, which the leftover
+    // separator never touches), then refills — the mechanism a human uses to close gaps between
+    // irregular parts. Opt-in and rearranges a feasible layout, so it is placement-changing.
+    if effort == SeparationEffort::Max {
+        densify(
+            &mut layout,
+            problem,
+            entities,
+            &order,
+            qty,
+            &mut prng,
+            &mut placed_per_type,
+        );
+    }
 
     let placements = extract_placements(&layout, entities);
 
@@ -922,6 +1175,183 @@ fn nest_core_imported(
         placements,
         unplaced,
     }
+}
+
+/// Densification steps: how many times the used span is shrunk (compounding [`DENSIFY_SHRINK`]). The
+/// loop stops early the first shrink the layout can no longer be separated to zero overlap, so this is
+/// an upper bound. Fixed integer — never a wall clock. Many small steps let the local GLS separator
+/// compact *incrementally* — each a nudge it can resolve — rather than one jump it gets stuck on.
+const DENSIFY_STEPS: u32 = 60;
+/// Per-step shrink of the used span along the compaction axis (1 % steps). Gentle by design: the
+/// separator is a *local* search, so it can only follow a slowly-tightening boundary.
+const DENSIFY_SHRINK: Scalar = 0.99;
+
+/// Densification / compaction (`SeparationEffort::Max`, docs/04 Tier D). Repeatedly shrink the sheet
+/// toward its bottom-left corner and re-separate the WHOLE layout — the GLS separator moves every
+/// placed part (sampling its allowed rotations), so the arrangement is pulled inward, closing the
+/// inter-part gaps a greedy LBF construction leaves. After each successful (feasible) compaction the
+/// freed space is re-filled with still-unplaced parts. Keeps the densest arrangement found (by total
+/// placed area, then earliest). A no-op when nothing is placed.
+///
+/// This is the mechanism that moves *already-feasible* parts — which the leftover-only
+/// [`sep::run_separation`] never touches (it only shoves neighbours of an overlapping seed). Cost is
+/// high (a full separation per shrink step), which is why it is gated behind the opt-in `Max` tier.
+/// Placement-changing: it deliberately rearranges a feasible layout.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn densify(
+    layout: &mut Layout,
+    problem: &Problem,
+    entities: &[Option<Item>],
+    order: &[usize],
+    qty: &[usize],
+    prng: &mut Prng,
+    placed_per_type: &mut [usize],
+) {
+    if layout.placed_items.is_empty() {
+        return;
+    }
+    let orig = layout.container.clone();
+    let bbox = orig.outer_cd.bbox;
+    let importer = make_importer(problem.min_sep);
+
+    // Compact along the axis with the most SLACK, keeping the other full. LBF packs full-height (or
+    // full-width) columns that grow along one axis, so the gaps to close live along that growth axis;
+    // shrinking it leaves a clean rectangular remnant at that end (docs/04 Tier D). Slack per axis =
+    // 1 − used_extent / sheet_extent; shrink the slacker one toward its low edge (the corner LBF packs
+    // toward), leaving the other axis at full extent.
+    let (ux, uy) = used_extent(layout);
+    let slack_x = 1.0 - (ux.1 - ux.0) / (bbox.x_max - bbox.x_min).max(f64::MIN_POSITIVE);
+    let slack_y = 1.0 - (uy.1 - uy.0) / (bbox.y_max - bbox.y_min).max(f64::MIN_POSITIVE);
+    let shrink_x = slack_x >= slack_y;
+    let (ax, ay) = (bbox.x_min, bbox.y_min); // anchor = the low corner
+
+    // Scales the raw outline + holes toward the anchor by `factor` (∈ (0,1]) along the chosen axis
+    // only.
+    let scale = |factor: Scalar| -> (Vec<[Scalar; 2]>, Vec<Vec<[Scalar; 2]>>) {
+        let s = |p: &[Scalar; 2]| {
+            if shrink_x {
+                [ax + (p[0] - ax) * factor, p[1]]
+            } else {
+                [p[0], ay + (p[1] - ay) * factor]
+            }
+        };
+        (
+            problem.container_outline.iter().map(s).collect(),
+            problem
+                .holes
+                .iter()
+                .map(|h| h.iter().map(s).collect())
+                .collect(),
+        )
+    };
+
+    let mut best = layout.save();
+    let mut best_ppt = placed_per_type.to_vec();
+    // Keep-best objective (docs/04 Tier D): the goal is to leave the largest usable REMNANT, so
+    // maximize placed area first (never drop a required part), then MINIMIZE the used bounding box —
+    // a smaller occupied region leaves more contiguous sheet. Higher area wins; equal area, smaller
+    // used bbox wins.
+    let (mut best_area, mut best_used) = (placed_cd_area(layout), placed_used_bbox_area(layout));
+
+    // Shrink RELATIVE TO THE USED SPAN, not the whole sheet: `base` is the scale factor that
+    // reproduces the current used extent along the compaction axis, so the first step already lands
+    // just inside it (immediate pressure) instead of wasting steps crossing the empty remnant.
+    let (anchor, sheet_span) = if shrink_x {
+        (ax, bbox.x_max - ax)
+    } else {
+        (ay, bbox.y_max - ay)
+    };
+    let used_far = if shrink_x { ux.1 } else { uy.1 };
+    let base = ((used_far - anchor) / sheet_span.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+
+    let mut mult: Scalar = 1.0;
+    for _ in 0..DENSIFY_STEPS {
+        mult *= DENSIFY_SHRINK;
+        let factor = base * mult;
+        let (out, hls) = scale(factor);
+        let Some(shrunk) = import_container_with_holes(&importer, &out, &hls) else {
+            break;
+        };
+        // Shrink the sheet: placed parts that no longer fit now overlap the boundary / each other.
+        layout.swap_container(shrunk);
+        let feasible = sep::separate_layout(layout, entities, prng);
+        // Evaluate against the REAL sheet (the shrunk one was only a compaction jig).
+        layout.swap_container(orig.clone());
+
+        if feasible && layout.is_feasible() {
+            // Compacted into the smaller region → free space opened in the real sheet. Refill any
+            // still-unplaced REQUIRED parts (run_separation respects `qty`).
+            sep::run_separation(
+                layout,
+                entities,
+                order,
+                qty,
+                prng,
+                placed_per_type,
+                SeparationEffort::Full,
+            );
+            let area = placed_cd_area(layout);
+            let used = placed_used_bbox_area(layout);
+            // Lexicographic keep-best via `total_cmp` (determinism-safe, as the multi-start reduction):
+            // more placed area wins; equal area, smaller used region (bigger remnant) wins.
+            let better = match area.total_cmp(&best_area) {
+                Ordering::Greater => true,
+                Ordering::Equal => used < best_used,
+                Ordering::Less => false,
+            };
+            if better {
+                best = layout.save();
+                best_ppt.copy_from_slice(placed_per_type);
+                best_area = area;
+                best_used = used;
+            }
+            // keep shrinking for more pressure
+        } else {
+            // This shrink was too aggressive to separate cleanly — revert and stop.
+            layout.restore(&best);
+            placed_per_type.copy_from_slice(&best_ppt);
+            break;
+        }
+    }
+    layout.restore(&best);
+    placed_per_type.copy_from_slice(&best_ppt);
+}
+
+/// Total CD-footprint area currently placed in the layout (rigid-invariant `pi.shape.area` sum, in
+/// deterministic slot order).
+fn placed_cd_area(layout: &Layout) -> Scalar {
+    layout.placed_items.values().map(|pi| pi.shape.area).sum()
+}
+
+/// The `((x_min, x_max), (y_min, y_max))` extent of every placed part's footprint — the "used
+/// region". `((0,0),(0,0))` when nothing is placed.
+fn used_extent(layout: &Layout) -> ((Scalar, Scalar), (Scalar, Scalar)) {
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        Scalar::INFINITY,
+        Scalar::INFINITY,
+        Scalar::NEG_INFINITY,
+        Scalar::NEG_INFINITY,
+    );
+    let mut any = false;
+    for pi in layout.placed_items.values() {
+        let b = pi.shape.bbox;
+        x0 = x0.min(b.x_min);
+        y0 = y0.min(b.y_min);
+        x1 = x1.max(b.x_max);
+        y1 = y1.max(b.y_max);
+        any = true;
+    }
+    if any {
+        ((x0, x1), (y0, y1))
+    } else {
+        ((0.0, 0.0), (0.0, 0.0))
+    }
+}
+
+/// Area of the bounding box enclosing every placed part — minimizing it maximizes the usable remnant.
+fn placed_used_bbox_area(layout: &Layout) -> Scalar {
+    let (x, y) = used_extent(layout);
+    (x.1 - x.0) * (y.1 - y.0)
 }
 
 /// Runs the nest from `n_starts` decorrelated seeds and returns the **densest** result — the
@@ -1047,6 +1477,7 @@ fn run_starts_with(
     areas: &[Scalar],
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
+    effort: SeparationEffort,
 ) -> Vec<(NestSolution, Scalar)> {
     (0..starts as u64)
         .map(|k| {
@@ -1059,6 +1490,7 @@ fn run_starts_with(
                 starts as u64,
                 strategy,
                 nfp_cache,
+                effort,
             );
             let area = placed_area(&sol, areas);
             (sol, area)
@@ -1084,6 +1516,7 @@ fn run_starts(
         areas,
         PlacementStrategy::Sampling,
         None,
+        SeparationEffort::Full,
     )
 }
 
@@ -1108,6 +1541,7 @@ fn run_starts_with(
     areas: &[Scalar],
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
+    effort: SeparationEffort,
 ) -> Vec<(NestSolution, Scalar)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..starts as u64)
@@ -1117,7 +1551,7 @@ fn run_starts_with(
                     // seed and order policy have a single definition, so the two builds cannot
                     // drift. The `Problem` and the optional `NfpCache` cross the threads as
                     // immutable references (no interior mutability — the sanctioned-exception
-                    // argument, docs/03 §6/§8 rule 9).
+                    // argument, docs/03 §6/§8 rule 9). `effort` is `Copy`, captured per start.
                     let sol = multistart_start_imported(
                         problem,
                         qty,
@@ -1127,6 +1561,7 @@ fn run_starts_with(
                         starts as u64,
                         strategy,
                         nfp_cache,
+                        effort,
                     );
                     let area = placed_area(&sol, areas);
                     (sol, area)

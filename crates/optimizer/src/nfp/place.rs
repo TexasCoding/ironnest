@@ -16,6 +16,7 @@
 //! §5.3). Verify rejections advance deterministically to the next candidate and are counted.
 
 use ironnest_cde::entities::{Item, Layout};
+use ironnest_geo::primitives::SPolygon;
 use ironnest_geo::{DTransformation, Scalar};
 
 use super::geom::{quantize, unquantize};
@@ -57,6 +58,11 @@ pub(crate) fn place_pass(
         let Some(item) = entities[t].as_ref() else {
             continue;
         };
+        // Scratch collision shape, cloned ONCE per type (not per instance): every instance of `t`
+        // shares the same base geometry, and the buffer is fully overwritten by `transform_from` on
+        // each pose test, so reuse is byte-identical — it only removes a per-placement clone.
+        let mut buffer = (*item.shape_cd).clone();
+        buffer.surrogate = None;
         while placed_per_type[t] < qty[t] {
             if try_place_one(
                 layout,
@@ -68,6 +74,7 @@ pub(crate) fn place_pass(
                 budget,
                 placed,
                 stats,
+                &mut buffer,
             ) {
                 placed_per_type[t] += 1;
             } else {
@@ -90,6 +97,7 @@ fn try_place_one(
     budget: u64,
     placed: &mut Vec<PlacedObstacle>,
     stats: &mut NfpPlaceStats,
+    buffer: &mut SPolygon,
 ) -> bool {
     // Candidates across the allowed rotations, merged under the exact lexicographic tie-break
     // (cost, rot_idx, x, y) — docs/03 §5.2.
@@ -97,17 +105,17 @@ fn try_place_one(
     let mut cands: Vec<(i64, usize, i64, i64)> = Vec::new();
     for r in 0..n_rots {
         let region = cache.feasible_region(t, r, placed);
-        for (cost, x, y) in candidates(&region, cache.loss_offsets(t, r)) {
+        let rot_cands = candidates(&region, cache.loss_offsets(t, r));
+        cands.reserve(rot_cands.len());
+        for (cost, x, y) in rot_cands {
             cands.push((cost, r, x, y));
         }
     }
     cands.sort_unstable();
 
-    let mut buffer = (*item.shape_cd).clone();
-    buffer.surrogate = None;
     for &(_, r, x, y) in &cands {
         let (fx, fy) = (unquantize(x), unquantize(y));
-        if search::feasible_at(layout.cde(), item, &mut buffer, rotations_rad[t][r], fx, fy) {
+        if search::feasible_at(layout.cde(), item, buffer, rotations_rad[t][r], fx, fy) {
             layout.place_item(item, DTransformation::new(rotations_rad[t][r], (fx, fy)));
             placed.push(PlacedObstacle {
                 item_id: t,
