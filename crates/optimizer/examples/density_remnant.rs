@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Throwaway remnant probe (docs/04 Tier D): the goal is to leave the largest usable REMNANT, i.e.
-//! compact the parts into the smallest region. A FIXED part set that all fits, nested Full vs Max,
-//! reporting the used bounding box (smaller = bigger remnant) and writing SVGs to /tmp so the two
-//! layouts can be compared by eye. Instant/std-trig are output/generation only (bench waiver).
+//! Throwaway remnant probe (docs/04 Tier D / §4e): the goal is to leave the largest usable REMNANT,
+//! i.e. compact the parts into the smallest region. A FIXED part set that all fits, nested Full vs
+//! Max at K=1 and K=8 (production path), reporting the used bounding box (smaller = bigger remnant)
+//! and writing SVGs to /tmp. Max at K>1 uses densify-once (explore Full, densify NestScore winner
+//! only) so K=8 wall ≈ K=1 densify + cheap multi-start. Instant/std-trig are output/generation only
+//! (bench waiver).
 
 use std::fmt::Write as _;
 

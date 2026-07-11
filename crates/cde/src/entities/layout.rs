@@ -43,16 +43,19 @@ impl Layout {
         layout
     }
 
-    /// Replaces the current container with a new one, rebuilding the collision detection engine accordingly.
-    pub fn swap_container(&mut self, container: Container) {
+    /// Replaces the current container with a new one, rebuilding the collision detection engine
+    /// accordingly. Returns the previous container (so callers can restore without re-cloning a
+    /// retained original — densify's shrink/restore loop uses this).
+    pub fn swap_container(&mut self, container: Container) -> Container {
         let cde_snapshot = self.cde.save();
-        // rebuild the CDE
-        self.container = container;
+        let old = std::mem::replace(&mut self.container, container);
+        // rebuild the CDE from the new container's base, then re-register dynamic hazards
         self.cde = self.container.base_cde.as_ref().clone();
         for hazard in cde_snapshot.dynamic_hazards {
             // re-register all dynamic hazards from the previous CDE snapshot
             self.cde.register_hazard(hazard);
         }
+        old
     }
 
     /// Saves the current state of the layout to be potentially restored to later.

@@ -351,6 +351,42 @@ Reproduced the sector corpus and **did not trust** the earlier "nothing left" co
 
 Performance posture is unchanged from §5: sep tail dominates; use `SeparationEffort::Fast` (15–18×) and `PreparedParts` (11.8× part-in-part). There is still **no free byte-identical 10×** for a single over-subscribed start — the work is inherent.
 
+## 4e. Max densify-once multi-start (shipped 2026-07-11) — production path speed
+
+**Target production config** (drawing_and_gcode station): `strategy=nfp`, `restarts=8`,
+`separation_effort=max`, `column_weight=3`. Density knobs are already dialed; the wall-clock tax
+was **Max densify × K starts** (losers densified then discarded by NestScore keep-best).
+
+**Policy (now default for Max when `restarts > 1`):**
+
+1. Explore all K starts at **Full** (construction + leftover sep + post-sep NFP refill — no densify).
+2. NestScore keep-best picks the winner (same remnant-first order).
+3. Re-run **only** that start with Max densify (+ post-densify NFP refill).
+
+`restarts == 1` densifies that single start unchanged (`nfp-max-densify` golden byte-identical).
+Full/Fast multi-start paths unchanged.
+
+**Also shipped with this change (byte-identical densify micros):**
+
+- Skip per-step leftover `run_separation` inside densify when demand is already met (all-fit jobs).
+- `Layout::swap_container` returns the previous container so densify restores the real sheet without
+  re-cloning it every shrink step.
+
+**Measured (`examples/density_remnant`, cone+square all-fit, release, sequential):**
+
+| Config | wall | remnant | max_x |
+|---|---:|---:|---:|
+| Max w3 K=1 | 2570 ms | 56.8 % | 103.6 |
+| Max w3 K=8 (densify-once) | **2607 ms** | **56.8 %** | **103.6** |
+| Full w3 K=8 (explore cost only) | 46 ms | 52.9 % | 113.4 |
+
+Previously Max K=8 densified every start (~8× densify wall). Densify-once makes K=8 ≈ K=1 + cheap
+Full multi-start (~same densify once). Wheel already builds with `--features parallel` so explore
+starts can wall-clock-overlap further on multi-core.
+
+**Still open (ranked for this production path):** densify-loop early-stop / step cap; 0c incremental
+snapshots; leftover-sep composition under Max for over-sub packs; NFP construction micros.
+
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 
 1. ~~**Tier 1 (proxy caching + CDE tuning)**~~ — **measured a wash** (§4). Ruled out; the sep tail is
