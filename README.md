@@ -147,6 +147,11 @@ A complete, end-to-end deterministic nester, shipping as a PyPI wheel.
   `prepare()` part library for part-in-part workloads (~M× faster); and a dev-profile build fix that
   cut the test suite ~12×. All opt-in and cross-platform byte-identical
   ([`docs/04`](docs/04-performance-remediation-plan.md)).
+- **Max densify performance (v0.6.2).** Production path `strategy=nfp` + `restarts=8` +
+  `separation_effort=max` + `column_weight=3`: densify-once multi-start, Fast densify/leftover
+  budgets under Max, and pose-only snapshots — ~100× wall cut on the remnant corpus with remnant
+  quality held ([`docs/04`](docs/04-performance-remediation-plan.md) §4e). Full/Fast defaults and
+  goldens unchanged.
 
 **Next:** Phase 5 — integration into the first consumer (a plasma CAD/CAM application). See
 [`docs/00-ironnest-architecture-and-plan.md`](docs/00-ironnest-architecture-and-plan.md) (the plan)

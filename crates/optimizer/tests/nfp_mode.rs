@@ -229,6 +229,51 @@ fn nfp_domain_error_surfaces() {
     }
 }
 
+/// Max densify-once multi-start (docs/04 §4e): K>1 explores at Full, densifies only the NestScore
+/// winner. Must be deterministic and place at least as many parts as a single Max start (demand
+/// first). Remnant may differ from densify-every-start — that is the deliberate speed policy.
+#[test]
+fn nfp_max_densify_once_multistart_is_deterministic_and_admits() {
+    let items = vec![rect(18.0, 8.0), rect(8.0, 8.0)];
+    let qty = [4usize, 8];
+    let container = rect(90.0, 20.0);
+    let rots = cardinal_per_item(2);
+    let cfg = NestConfig {
+        min_sep: 0.0,
+        seed: 5,
+        budget: 400,
+        restarts: 4,
+        strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Max,
+        column_weight: 3,
+    };
+    let a = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
+    let b = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
+    assert_eq!(a, b, "Max densify-once multi-start must be byte-identical");
+    let k1 = nest_with_config(
+        &items,
+        &qty,
+        &container,
+        &[],
+        &rots,
+        &NestConfig {
+            restarts: 1,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    assert!(
+        a.placements.len() >= k1.placements.len(),
+        "Max densify-once K=4 must not place fewer than Max K=1 ({} vs {})",
+        a.placements.len(),
+        k1.placements.len()
+    );
+    assert_eq!(
+        a.unplaced.len() + a.placements.len(),
+        qty.iter().sum::<usize>()
+    );
+}
+
 #[test]
 fn sampling_multi_config_equals_multi_multistart_byte_for_byte() {
     // The multi-sheet frozen-wrapper contract: nest_multi_with_config(Sampling) IS

@@ -578,6 +578,12 @@ pub enum SeparationEffort {
     /// separator moves every placed part and samples its rotations), pulling the arrangement inward to
     /// close inter-part gaps; freed space is then re-filled. Highest density, highest cost. Strictly
     /// placement-changing (it *rearranges* a feasible layout); opt-in.
+    ///
+    /// **Multi-start policy (densify-once):** with `restarts > 1`, all K starts explore at Fast
+    /// leftover cost (construction + Fast leftover sep + post-sep NFP refill, **no densify**);
+    /// `NestScore` keep-best picks the winner; **only that start** is re-run with densify. Avoids
+    /// K independent densify loops and the Full leftover tax under Max (docs/04 §4e).
+    /// `restarts == 1` densifies that single start after a Fast leftover pass.
     Max,
 }
 
@@ -703,7 +709,7 @@ pub fn nest_with_config(
         )?),
     };
 
-    let runs = run_starts_with(
+    Ok(reduce_starts(
         &problem,
         qty,
         config.seed,
@@ -714,8 +720,7 @@ pub fn nest_with_config(
         cache.as_ref(),
         config.separation_effort,
         config.column_weight,
-    );
-    Ok(keep_best_start(runs))
+    ))
 }
 
 /// Multi-sheet nest with an explicit [`NestConfig`] (the [`nest_multi_multistart_per_item`]
@@ -788,7 +793,7 @@ pub fn nest_multi_with_config(
             }
         };
 
-        let runs = run_starts_with(
+        let sol = reduce_starts(
             &problem,
             &remaining,
             sheet_seed,
@@ -800,7 +805,6 @@ pub fn nest_multi_with_config(
             config.separation_effort,
             config.column_weight,
         );
-        let sol = keep_best_start(runs);
 
         for p in &sol.placements {
             remaining[p.item] -= 1;
@@ -989,7 +993,7 @@ pub fn nest_with_prepared_weighted(
         )?),
     };
 
-    let runs = run_starts_with(
+    Ok(reduce_starts(
         &problem,
         qty,
         seed,
@@ -1000,8 +1004,7 @@ pub fn nest_with_prepared_weighted(
         cache.as_ref(),
         separation_effort,
         column_weight,
-    );
-    Ok(keep_best_start(runs))
+    ))
 }
 
 /// The imported, placement-ready problem (the N1a import hoist — docs/03 §6): items, container,
@@ -1282,6 +1285,14 @@ fn nest_core_imported(
     // Separation search (Phase 2b): for any still-unplaced part, allow overlap then shove neighbours
     // apart (sparrow GLS) to discover interlocking arrangements greedy construction cannot reach. A
     // no-op when everything already placed, so the dense rectangular cases pay nothing.
+    //
+    // Max uses the **Fast leftover budget** here (area-skip + reduced sep), then densifies below.
+    // Full leftover under Max was the 97 s over-sub tax with almost no densify benefit — densify
+    // only rearranges already-placed parts (docs/04 §4e). Placement-changing vs old Max leftover.
+    let leftover_effort = match effort {
+        SeparationEffort::Max => SeparationEffort::Fast,
+        other => other,
+    };
     sep::run_separation(
         &mut layout,
         entities,
@@ -1289,7 +1300,7 @@ fn nest_core_imported(
         qty,
         &mut prng,
         &mut placed_per_type,
-        effort,
+        leftover_effort,
     );
 
     // Post-separation NFP refill (docs/03 §13 Q5 — the GO density lever): separation can open
@@ -1376,13 +1387,21 @@ fn nest_core_imported(
 }
 
 /// Densification steps: how many times the used span is shrunk (compounding [`DENSIFY_SHRINK`]). The
-/// loop stops early the first shrink the layout can no longer be separated to zero overlap, so this is
-/// an upper bound. Fixed integer — never a wall clock. Many small steps let the local GLS separator
-/// compact *incrementally* — each a nudge it can resolve — rather than one jump it gets stuck on.
+/// loop also stops on the first infeasible shrink and on a `NestScore` plateau ([`DENSIFY_PLATEAU`]),
+/// so this is an upper bound. Fixed integer — never a wall clock. Many small steps let the local GLS
+/// separator compact *incrementally* — each a nudge it can resolve — rather than one jump it gets
+/// stuck on.
 const DENSIFY_STEPS: u32 = 60;
 /// Per-step shrink of the used span along the compaction axis (1 % steps). Gentle by design: the
-/// separator is a *local* search, so it can only follow a slowly-tightening boundary.
+/// separator is a *local* search, so it can only follow a slowly-tightening boundary. (2 % was
+/// measured ~20 % faster densify but +0.2 `max_x` on the remnant corpus — keep 1 %.)
 const DENSIFY_SHRINK: Scalar = 0.99;
+/// Stop densify after this many consecutive *successful* shrinks that do not beat the `NestScore`
+/// incumbent. Later steps still run a full `separate_layout` even when the keep-best already plateaus,
+/// which dominated wall-clock on the production Max path (docs/04 §4e). Placement-changing only if a
+/// later post-plateau step would have improved the score (rare on measured corpora); the incumbent
+/// best is always restored.
+const DENSIFY_PLATEAU: u32 = 5;
 
 /// Densification / compaction (`SeparationEffort::Max`, docs/04 Tier D). Repeatedly shrink the sheet
 /// toward its bottom-left corner and re-separate the WHOLE layout — the GLS separator moves every
@@ -1408,8 +1427,7 @@ fn densify(
     if layout.placed_items.is_empty() {
         return;
     }
-    let orig = layout.container.clone();
-    let bbox = orig.outer_cd.bbox;
+    let bbox = layout.container.outer_cd.bbox;
     let importer = make_importer(problem.min_sep);
 
     // Compact along the axis with the most SLACK, keeping the other full. LBF packs full-height (or
@@ -1443,7 +1461,9 @@ fn densify(
         )
     };
 
-    let mut best = layout.save();
+    // Pose-only keep-best: densify always evaluates on the real sheet (swap back before score), so
+    // the container in a full `Layout::save` would be unused on restore (docs/04 0c).
+    let mut best = layout.save_poses();
     let mut best_ppt = placed_per_type.to_vec();
     // Keep-best: same remnant-first order as multi-start ([`NestScore`]) — max placed area, then
     // minimize the packing's high-side edge so the free strip at the sheet end is as large as
@@ -1465,7 +1485,12 @@ fn densify(
     let used_far = if shrink_x { ux.1 } else { uy.1 };
     let base = ((used_far - anchor) / sheet_span.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
 
+    // Demand already met? Then the per-step leftover `run_separation` is a pure no-op that still
+    // walks the order — skip it (byte-identical when nothing is unplaced).
+    let demand_open = |ppt: &[usize]| order.iter().any(|&id| ppt[id] < qty[id]);
+
     let mut mult: Scalar = 1.0;
+    let mut plateau: u32 = 0;
     for _ in 0..DENSIFY_STEPS {
         mult *= DENSIFY_SHRINK;
         let factor = base * mult;
@@ -1474,38 +1499,51 @@ fn densify(
             break;
         };
         // Shrink the sheet: placed parts that no longer fit now overlap the boundary / each other.
-        layout.swap_container(shrunk);
+        // `swap_container` returns the real sheet so we restore without re-cloning it every step.
+        let real_sheet = layout.swap_container(shrunk);
         let feasible = sep::separate_layout(layout, entities, prng);
         // Evaluate against the REAL sheet (the shrunk one was only a compaction jig).
-        layout.swap_container(orig.clone());
+        let _shrunk = layout.swap_container(real_sheet);
 
         if feasible && layout.is_feasible() {
             // Compacted into the smaller region → free space opened in the real sheet. Refill any
-            // still-unplaced REQUIRED parts (run_separation respects `qty`).
-            sep::run_separation(
-                layout,
-                entities,
-                order,
-                qty,
-                prng,
-                placed_per_type,
-                SeparationEffort::Full,
-            );
+            // still-unplaced REQUIRED parts (skip when demand is already met — all-fit remnant jobs).
+            if demand_open(placed_per_type) {
+                sep::run_separation(
+                    layout,
+                    entities,
+                    order,
+                    qty,
+                    prng,
+                    placed_per_type,
+                    SeparationEffort::Full,
+                );
+            }
             let score = NestScore::from_layout(layout, &densify_areas);
             if score.better_than(best_score) {
-                best = layout.save();
+                best = layout.save_poses();
                 best_ppt.copy_from_slice(placed_per_type);
                 best_score = score;
+                plateau = 0;
+            } else {
+                plateau += 1;
+                if plateau >= DENSIFY_PLATEAU {
+                    // Keep-best has stalled; further shrinks thrash the separator without improving
+                    // the remnant metric. Restore the incumbent and stop.
+                    layout.restore_poses(&best);
+                    placed_per_type.copy_from_slice(&best_ppt);
+                    break;
+                }
             }
-            // keep shrinking for more pressure
+            // keep shrinking for more pressure (while plateau < limit)
         } else {
             // This shrink was too aggressive to separate cleanly — revert and stop.
-            layout.restore(&best);
+            layout.restore_poses(&best);
             placed_per_type.copy_from_slice(&best_ppt);
             break;
         }
     }
-    layout.restore(&best);
+    layout.restore_poses(&best);
     placed_per_type.copy_from_slice(&best_ppt);
 }
 
@@ -1634,17 +1672,99 @@ pub fn nest_multistart_per_item(
 /// packing far-edge). An exact score tie keeps the earliest *k*. Pure function of the run list —
 /// no cross-thread float reduction.
 fn keep_best_start(runs: Vec<(NestSolution, NestScore)>) -> NestSolution {
-    let mut best: Option<(NestSolution, NestScore)> = None;
-    for (sol, score) in runs {
-        let better = best
-            .as_ref()
-            .is_none_or(|(_, best_score)| score.better_than(*best_score));
-        if better {
-            best = Some((sol, score));
+    let best_k = keep_best_start_index(&runs);
+    runs.into_iter()
+        .nth(best_k)
+        .expect("n_starts is clamped to >= 1, so at least one solution is produced")
+        .0
+}
+
+/// Index of the [`NestScore`] winner in canonical *k* order (earliest *k* on a full tie).
+fn keep_best_start_index(runs: &[(NestSolution, NestScore)]) -> usize {
+    assert!(
+        !runs.is_empty(),
+        "n_starts is clamped to >= 1, so at least one solution is produced"
+    );
+    let mut best_i = 0;
+    let mut best_score = runs[0].1;
+    for (i, (_, score)) in runs.iter().enumerate().skip(1) {
+        if score.better_than(best_score) {
+            best_i = i;
+            best_score = *score;
         }
     }
-    best.expect("n_starts is clamped to >= 1, so at least one solution is produced")
+    best_i
+}
+
+/// Multi-start reduction with **Max densify-once** (production path: `nfp + restarts=8 + max`).
+///
+/// When `effort == Max` and `starts > 1`:
+/// 1. Explore all K starts at [`SeparationEffort::Fast`] leftover cost (construction + Fast leftover
+///    sep + post-sep NFP refill — **no densify**). Fast avoids the Full leftover thrash on
+///    over-subscribed packs while still ranking starts by remnant-first [`NestScore`].
+/// 2. Keep best by remnant-first [`NestScore`].
+/// 3. Re-run **only** the winning start with Max densify (Fast leftover + densify).
+///
+/// This cuts densify from K× to 1× and Full leftover from K× to ~0 while keeping multi-start
+/// diversity. `restarts == 1` and non-Max efforts keep the previous reduce-everything path
+/// (byte-identical for Full/Fast; Max K=1 is placement-changing vs pre-Fast-leftover Max only when
+/// leftover actually runs).
+#[allow(clippy::too_many_arguments)]
+fn reduce_starts(
+    problem: &Problem,
+    qty: &[usize],
+    seed: u64,
+    budget: u64,
+    starts: usize,
+    areas: &[Scalar],
+    strategy: PlacementStrategy,
+    nfp_cache: Option<&nfp::NfpCache>,
+    effort: SeparationEffort,
+    column_weight: u32,
+) -> NestSolution {
+    if effort == SeparationEffort::Max && starts > 1 {
+        let runs = run_starts_with(
+            problem,
+            qty,
+            seed,
+            budget,
+            starts,
+            areas,
+            strategy,
+            nfp_cache,
+            SeparationEffort::Fast,
+            column_weight,
+        );
+        let best_k = keep_best_start_index(&runs);
+        // Densify the NestScore winner only. Same per-start seed + order policy as exploration.
+        multistart_start_imported(
+            problem,
+            qty,
+            seed,
+            budget,
+            best_k as u64,
+            starts as u64,
+            strategy,
+            nfp_cache,
+            SeparationEffort::Max,
+            column_weight,
+            areas,
+        )
         .0
+    } else {
+        keep_best_start(run_starts_with(
+            problem,
+            qty,
+            seed,
+            budget,
+            starts,
+            areas,
+            strategy,
+            nfp_cache,
+            effort,
+            column_weight,
+        ))
+    }
 }
 
 /// Runs `starts` independent constructions over one shared imported [`Problem`], start *k* at

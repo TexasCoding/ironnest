@@ -21,6 +21,9 @@ pub use layout::Layout;
 pub use layout::LayoutSnapshot;
 
 #[doc(inline)]
+pub use layout::PoseSnapshot;
+
+#[doc(inline)]
 pub use placed_item::PlacedItem;
 
 #[doc(inline)]

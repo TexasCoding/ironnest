@@ -133,19 +133,11 @@ pub fn run_separation(
 /// the container: the shrink makes some placed parts overlap the smaller boundary / each other, and
 /// this pulls the whole arrangement inward to a tighter feasible packing.
 pub fn separate_layout(layout: &mut Layout, entities: &[Option<Item>], prng: &mut Prng) -> bool {
-    // A moderately stronger budget than the leftover-insertion `SEP_CONFIG`: compaction re-packs the
-    // whole layout against a tightening boundary, which benefits from more strikes (each rolls back to
-    // the incumbent but keeps the evolved GLS weights — the pressure that lets a wedged part jump).
-    // Opt-in (`Max`) so the extra cost is chosen. All integers — never a wall clock.
-    const DENSIFY_SEP: SepConfig = SepConfig {
-        sample: SampleConfig {
-            n_container_samples: 80,
-            n_focussed_samples: 40,
-            n_coord_descents: 3,
-        },
-        iter_no_imprv_limit: 200,
-        strike_limit: 6,
-    };
+    // Densify re-packs the whole layout against a tightening boundary. Called many times per Max
+    // nest (1% shrink steps), so per-call cost multiplies hard. Measured (docs/04 §4e A/B):
+    // Full `SEP_CONFIG` / mid-tier budgets held remnant but cost 2–8× this Fast budget; Fast
+    // held max_x/remnant on the cone+square corpus and goldens. All integers — never a wall clock.
+    const DENSIFY_SEP: SepConfig = SEP_CONFIG_FAST;
     let mut tracker = CollisionTracker::new(layout);
     separator::separate(layout, entities, &mut tracker, prng, DENSIFY_SEP)
 }
@@ -161,7 +153,8 @@ fn try_insert(
     seed_samples: usize,
     sep_cfg: SepConfig,
 ) -> bool {
-    let snapshot = layout.save();
+    // Pose-only: try_insert never swaps the container (docs/04 0c).
+    let snapshot = layout.save_poses();
 
     let Some(seed_dt) = search::lowest_overlap_pose(layout, item, prng, seed_samples) else {
         return false; // the item does not fit the container in any orientation at all
@@ -178,7 +171,7 @@ fn try_insert(
     if feasible && layout.is_feasible() {
         true
     } else {
-        layout.restore(&snapshot);
+        layout.restore_poses(&snapshot);
         false
     }
 }
