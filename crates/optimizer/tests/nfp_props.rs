@@ -152,7 +152,7 @@ fn p1_soundness_all_candidates_cde_feasible() {
                 continue;
             };
             let region = cache.feasible_region(t, r, &placed);
-            let cands = candidates(&region, cache.loss_offsets(t, r));
+            let cands = candidates(&region, cache.loss_offsets(t, r), 10);
             for &(_, x, y) in cands.iter().take(60) {
                 assert!(
                     cde_feasible(&layout, item, rad[t][r], unquantize(x), unquantize(y)),
@@ -278,8 +278,8 @@ fn p8_double_build_is_byte_identical() {
             let reg2 = cache2.feasible_region(t, r, &placed);
             assert_eq!(reg1, reg2, "regions must be byte-identical (t={t}, r={r})");
             assert_eq!(
-                candidates(&reg1, cache1.loss_offsets(t, r)),
-                candidates(&reg2, cache2.loss_offsets(t, r)),
+                candidates(&reg1, cache1.loss_offsets(t, r), 10),
+                candidates(&reg2, cache2.loss_offsets(t, r), 10),
             );
         }
     }

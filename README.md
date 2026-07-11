@@ -51,6 +51,46 @@ placements, unplaced = ironnest.nest(
   — e.g. rectangles pinned to `[0, 90]` while triangles interlock on `[0, 45, …, 315]`. Per-item sets
   are equally byte-identical across platforms (the cross-platform golden covers a per-item case).
 
+## Denser packing & speed knobs
+
+`nest` / `nest_multi` take optional keyword arguments that trade run time for density or speed. Each
+keeps the byte-identical determinism contract — the same arguments always reproduce the same layout:
+
+- **`strategy`** — `"sampling"` (default) or **`"nfp"`**, the exact no-fit-polygon constructive mode:
+  integer-arithmetic Minkowski placement that puts parts in *contact* (killing the touching-artifact
+  gaps the sampler leaves) and nests into concave pockets. Recommended for irregular / curved parts.
+- **`restarts`** — deterministic best-of-K multi-start (default `1`). Runs K decorrelated seeds and
+  keeps the densest, remnant-first result; `8`–`16` meaningfully tightens heterogeneous packs.
+- **`separation_effort`** — how hard the post-construction search works on the leftovers:
+  - `"full"` (default) — the shipped behaviour;
+  - `"fast"` — skip provably-hopeless placements + a reduced budget: **~15× faster** on
+    over-subscribed jobs (a deliberately different, still-feasible layout);
+  - `"max"` — a **densification / compaction** pass that shrinks the pack toward one corner to leave
+    the largest usable **remnant** (a clean free strip) at the sheet's end.
+- **`column_weight`** — the Left-Bottom-Fill horizontal weight for NFP placement (default `10`);
+  lowering it toward `3` closes vertical gaps between irregular parts.
+
+```python
+# Densest end-remnant for a fits-on-one-sheet job of curved parts:
+placements, unplaced = ironnest.nest(
+    items, qty, container, holes=[], min_sep=0.375,
+    rotations=[0, 90, 180, 270], seed=1, budget=400,
+    strategy="nfp", column_weight=3, restarts=8, separation_effort="max",
+)
+```
+
+### Reusing a part library across many containers
+
+For *part-in-part* workloads — nesting one part set into many parent shapes — **`prepare`** builds the
+container-independent geometry (item import + the O(P²) pairwise NFP table) **once** and reuses it
+(~M× faster over M calls, byte-identical):
+
+```python
+prepared = ironnest.prepare(items, rotations=[0, 90, 180, 270], min_sep=0.375, strategy="nfp")
+for parent in parents:
+    placements, unplaced = prepared.nest(qty, parent, holes=[], seed=1, budget=400)
+```
+
 ## Why it exists
 
 Existing irregular nesters force a bad trade:
@@ -99,6 +139,14 @@ A complete, end-to-end deterministic nester, shipping as a PyPI wheel.
   maturin/cibuildwheel.
 - **Phase 6 — interior voids + multi-sheet.** `nest(holes=…)` keep-out zones (nesting inside parts)
   and `nest_multi(sheets=…)`, with a deterministic min-separation offsetter.
+- **Exact-NFP construction mode (v0.5.0).** `strategy="nfp"` — an integer-arithmetic no-fit-polygon
+  constructive placer that places in contact and nests concave pockets
+  ([`docs/03`](docs/03-nfp-construction-mode.md)).
+- **Density & speed knobs (v0.6.0).** Separation-effort tiers (`"fast"` ≈ 15× on over-subscribed
+  packs, `"max"` remnant-maximizing densification); a tunable LBF `column_weight`; a reusable
+  `prepare()` part library for part-in-part workloads (~M× faster); and a dev-profile build fix that
+  cut the test suite ~12×. All opt-in and cross-platform byte-identical
+  ([`docs/04`](docs/04-performance-remediation-plan.md)).
 
 **Next:** Phase 5 — integration into the first consumer (a plasma CAD/CAM application). See
 [`docs/00-ironnest-architecture-and-plan.md`](docs/00-ironnest-architecture-and-plan.md) (the plan)

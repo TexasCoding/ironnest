@@ -23,8 +23,8 @@
 //!   deterministic op history); it is part of the contract, so it is dumped unsorted.
 
 use ironnest_optimizer::{
-    NestConfig, Placement, PlacementStrategy, Scalar, nest, nest_multistart, nest_per_item,
-    nest_with_config,
+    NestConfig, Placement, PlacementStrategy, Scalar, SeparationEffort, nest, nest_multistart,
+    nest_per_item, nest_with_config,
 };
 use std::fmt::Write as _;
 
@@ -272,7 +272,8 @@ fn dump() -> String {
     // keeps start k=2 — the trailing jittered block of the contiguous-block policy (verified:
     // per-start placed areas [646, 646, 673]). This case is the cross-platform byte-stability PROOF
     // for the jittered path (`start_order_policy`), which the all-placing `multistart-mixed` case
-    // above can never exercise (its starts tie and the earliest-k canonical start always wins).
+    // above cannot: its starts tie on placed area, so the remnant-first `NestScore` tie-break
+    // (min used_x_max) — not the insertion-order diversification — decides that case's winner.
     writeln!(out, "# multistart-overflow").unwrap();
     let mo = nest_multistart(
         &[rect(13.0, 7.0), rect(10.0, 10.0)],
@@ -300,6 +301,8 @@ fn dump() -> String {
         budget: 400,
         restarts: 1,
         strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Full,
+        column_weight: 10,
     };
     let per_item = |n: usize| -> Vec<Vec<Scalar>> { (0..n).map(|_| CARDINAL.to_vec()).collect() };
 
@@ -393,6 +396,8 @@ fn dump() -> String {
             budget: 500,
             restarts: 3,
             strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Full,
+            column_weight: 10,
         },
     )
     .expect("in-domain");
@@ -407,6 +412,74 @@ fn dump() -> String {
         &[],
         &per_item(1),
         &nfp_cfg(1.0, 8),
+    )
+    .expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Fast separation tier (`SeparationEffort::Fast`, perf Tier 0, docs/04) — a DELIBERATELY
+    // placement-changing result vs `Full`, pinned into the cross-platform byte-identity contract on
+    // its own terms (the pure-integer NFP construction + the seeded, fixed-budget separator are as
+    // deterministic under the reduced Fast budget as under Full). Two cases pin the two Fast branches:
+    //
+    // (a) reduced-budget separator: 12 squares of 100 into a 25×25 = 625 sheet — only 4 fit
+    //     geometrically (2×2 in 20×20), so the 8 leftovers each run the REDUCED per-insert separator
+    //     budget (SEP_CONFIG_FAST / SEED_SAMPLES_FAST) and fail. Placed area (400) stays below the
+    //     container (625), so the area-skip does NOT fire here — this case locks the Fast PRNG path.
+    writeln!(out, "# nfp-fast-reduced-budget").unwrap();
+    let fast_cfg = |container_side: Scalar, qty: usize| {
+        (
+            vec![rect(10.0, 10.0)],
+            vec![qty],
+            rect(container_side, container_side),
+        )
+    };
+    let (items, q, cont) = fast_cfg(25.0, 12);
+    let nfp_fast = |seed: u64| NestConfig {
+        min_sep: 0.0,
+        seed,
+        budget: 400,
+        restarts: 1,
+        strategy: PlacementStrategy::Nfp,
+        separation_effort: SeparationEffort::Fast,
+        column_weight: 10,
+    };
+    let sol =
+        nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // (b) area-conservation hopeless-skip: 12 squares of 100 into a 30.01×30.01 ≈ 900.6 sheet — the
+    //     0.01 slack lets the □E-backoff contact placement seat all 9 (perfect 3×3 grid, area 900), so
+    //     the 3 leftovers each trip the area-skip (900 + 100 > 900.6) and are dropped WITHOUT running
+    //     the separator. Locks the sound Tier 0a skip path. (An exact 30.0 sheet seats only 4 — the
+    //     backoff denies 3-in-a-row — which is why contact-columns above also uses 30.01.)
+    writeln!(out, "# nfp-fast-area-skip").unwrap();
+    let (items, q, cont) = fast_cfg(30.01, 12);
+    let sol =
+        nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Max densification tier (`SeparationEffort::Max`, docs/04 Tier D): a small all-fit pack with
+    // horizontal slack — densify shrinks the sheet toward its corner and re-separates the whole
+    // layout (moving already-placed parts + sampling rotations) to compact the pack and enlarge the
+    // end remnant, then refills. A DELIBERATELY placement-changing tier; this case pins its
+    // cross-platform byte-identity contract (the shrink/separate/refill loop is a pure function of
+    // the seeded PRNG + integer geometry).
+    writeln!(out, "# nfp-max-densify").unwrap();
+    let sol = nest_with_config(
+        &[rect(18.0, 8.0), rect(8.0, 8.0)],
+        &[4, 8],
+        &rect(90.0, 20.0),
+        &[],
+        &per_item(2),
+        &NestConfig {
+            min_sep: 0.0,
+            seed: 5,
+            budget: 400,
+            restarts: 1,
+            strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Max,
+            column_weight: 10,
+        },
     )
     .expect("in-domain");
     write_solution(&mut out, &sol.placements, &sol.unplaced);

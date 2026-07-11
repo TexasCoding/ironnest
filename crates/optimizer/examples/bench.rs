@@ -14,7 +14,8 @@
 //! budget)`. Timing is reported only to stderr-style stdout text; it is NOT part of any golden.
 
 use ironnest_optimizer::{
-    NestConfig, PlacementStrategy, Scalar, nest, nest_multistart, nest_with_config,
+    NestConfig, PlacementStrategy, Scalar, SeparationEffort, nest, nest_multistart,
+    nest_with_config,
 };
 
 fn rect(w: Scalar, h: Scalar) -> Vec<[Scalar; 2]> {
@@ -255,6 +256,8 @@ fn nfp_cache_probe() {
         budget: 1,
         restarts: 1,
         strategy: ironnest_optimizer::PlacementStrategy::Nfp,
+        separation_effort: ironnest_optimizer::SeparationEffort::Full,
+        column_weight: 10,
     };
     let mut pair_count = 0usize;
     let ms = best_ms(3, || {
@@ -291,6 +294,8 @@ fn nfp_probe(
             budget: 2000, // drives only the sampling fallback + the sep tail's insertion attempts
             restarts: k,
             strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Full,
+            column_weight: 10,
         };
         let mut placed = 0usize;
         let mut placed_area = 0.0;

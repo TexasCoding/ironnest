@@ -425,18 +425,36 @@ impl NfpCache {
     }
 }
 
+/// Default LBF horizontal weight (jagua's `X_MULTIPLIER`). Heavy columns; see [`candidates`].
+pub const DEFAULT_COLUMN_WEIGHT: u32 = 10;
+
 /// Sorted candidate poses for a region: every vertex of every ring (outer AND hole — hole vertices
 /// can never win the strictly-linear loss but are harmless), as `(cost, x, y)` ascending with the
 /// deterministic lexicographic tie-break (docs/03 §5.2). The caller walks in order and CDE-verifies.
+///
+/// `column_weight` is the LBF horizontal multiplier (`cost = w·x_max + y_max`). The historical
+/// default of 10 over-forces strict left-columns and leaves vertical gaps between irregular parts;
+/// measured on consumer-like sector packs, `w = 3` gains ~2–3 pp utilization (docs/04 §4c). Weight
+/// `0` is pure bottom-first (allowed; not recommended as a general default).
 #[must_use]
-pub fn candidates(region: &Shapes, loss_offsets: (i64, i64)) -> Vec<(i64, i64, i64)> {
+pub fn candidates(
+    region: &Shapes,
+    loss_offsets: (i64, i64),
+    column_weight: u32,
+) -> Vec<(i64, i64, i64)> {
     let (bx, by) = loss_offsets;
-    let mut out: Vec<(i64, i64, i64)> = region
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|p| (10 * (p.x + bx) + (p.y + by), p.x, p.y))
-        .collect();
+    // Pre-size to the exact vertex count (nested flatten's size_hint is imprecise, so `collect` would
+    // otherwise re-allocate as the region grows) — byte-identical, just fewer allocations.
+    let cap = region.iter().flatten().map(Vec::len).sum();
+    let mut out: Vec<(i64, i64, i64)> = Vec::with_capacity(cap);
+    let w = i64::from(column_weight);
+    out.extend(
+        region
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|p| (w * (p.x + bx) + (p.y + by), p.x, p.y)),
+    );
     out.sort_unstable();
     out.dedup();
     out

@@ -61,7 +61,10 @@ pub fn improve(
 }
 
 /// Slides every placed item toward the bottom-left until it contacts a neighbour or the boundary.
-fn compact(layout: &mut Layout, entities: &[Option<Item>]) {
+///
+/// Remnant goal: pulls a gappy-but-feasible packing toward the low corner so free space consolidates
+/// as a strip at the sheet end. Pure geometry (no PRNG); every re-place is CDE-verified.
+pub(crate) fn compact(layout: &mut Layout, entities: &[Option<Item>]) {
     // Snapshot keys: each item is processed once; the slide re-inserts under a fresh key.
     let keys: Vec<PItemKey> = layout.placed_items.keys().collect();
     for pk in keys {

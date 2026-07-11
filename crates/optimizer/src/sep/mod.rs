@@ -26,8 +26,10 @@ mod search;
 mod separator;
 mod tracker;
 
+use crate::SeparationEffort;
 use crate::prng::Prng;
 use ironnest_cde::entities::{Item, Layout};
+use ironnest_geo::Scalar;
 use search::SampleConfig;
 use separator::SepConfig;
 use tracker::CollisionTracker;
@@ -48,9 +50,31 @@ const SEP_CONFIG: SepConfig = SepConfig {
 /// Poses sampled when seeding a new (overlapping) part at its lowest-overlap position. Fixed.
 const SEED_SAMPLES: usize = 400;
 
+/// [`SeparationEffort::Fast`] per-insertion budget: ~1/8th the work of [`SEP_CONFIG`]. On an
+/// over-subscribed pack most inserts fail regardless of budget, and the full budget's marginal
+/// placements are rare — so a much smaller budget trades a handful of parts for a large wall-clock cut
+/// (docs/04 Tier 0b). All integers; the reduced counts keep the search deterministic.
+const SEP_CONFIG_FAST: SepConfig = SepConfig {
+    sample: SampleConfig {
+        n_container_samples: 30,
+        n_focussed_samples: 15,
+        n_coord_descents: 2,
+    },
+    iter_no_imprv_limit: 40,
+    strike_limit: 2,
+};
+
+/// [`SeparationEffort::Fast`] seed-sample count (vs [`SEED_SAMPLES`]).
+const SEED_SAMPLES_FAST: usize = 100;
+
 /// Tries to insert every still-unplaced instance (largest-first) via overlap-then-separate, updating
 /// `placed_per_type`. Runs after the constructive `improve()` pass; a no-op when nothing is unplaced
 /// (so the dense rectangular cases skip it entirely).
+///
+/// `effort` selects the tail's aggressiveness. [`SeparationEffort::Full`] is the shipped, byte-stable
+/// behavior (full budget, every unplaced part attempted). [`SeparationEffort::Fast`] adds an
+/// area-conservation skip of provably-hopeless inserts and runs a reduced per-insert budget — a
+/// deliberately different (re-blessed) layout that is far cheaper on over-subscribed packs (docs/04).
 pub fn run_separation(
     layout: &mut Layout,
     entities: &[Option<Item>],
@@ -58,14 +82,40 @@ pub fn run_separation(
     qty: &[usize],
     prng: &mut Prng,
     placed_per_type: &mut [usize],
+    effort: SeparationEffort,
 ) {
+    let fast = effort == SeparationEffort::Fast;
+    let (seed_samples, sep_cfg) = if fast {
+        (SEED_SAMPLES_FAST, SEP_CONFIG_FAST)
+    } else {
+        (SEED_SAMPLES, SEP_CONFIG)
+    };
+
+    // Area-conservation feasibility bound (Fast only, docs/04 Tier 0a): placed CD footprints are
+    // pairwise disjoint and lie inside the container's CD region, so their areas sum to <= the
+    // container CD area; a candidate whose CD area would push that sum past the container CD area
+    // cannot be placed collision-free by ANY rearrangement, so the separator is guaranteed to fail.
+    // Skipping it is SOUND (never skips a placeable part). Using the raw container CD area (ignoring
+    // keep-out zones, which only reduce real capacity) keeps the estimate an over-estimate of free
+    // area — the safe direction. `pi.shape.area` is rigid-invariant, so it equals the type's CD area.
+    let container_cd_area = layout.container.outer_cd.area;
+    let mut placed_cd_area: Scalar = layout.placed_items.values().map(|pi| pi.shape.area).sum();
+
     for &item_id in order {
         let Some(item) = entities[item_id].as_ref() else {
             continue;
         };
+        let part_cd_area = item.shape_cd.area;
         while placed_per_type[item_id] < qty[item_id] {
-            if try_insert(layout, entities, item, prng) {
+            if fast && placed_cd_area + part_cd_area > container_cd_area {
+                // No room by area conservation — a guaranteed separator failure. Every further copy
+                // of this type is at least as large, so stop this type (matches the fail-then-break
+                // control flow below).
+                break;
+            }
+            if try_insert(layout, entities, item, prng, seed_samples, sep_cfg) {
                 placed_per_type[item_id] += 1;
+                placed_cd_area += part_cd_area;
             } else {
                 // If one more of this type cannot be made to fit, neither can further copies.
                 break;
@@ -74,23 +124,52 @@ pub fn run_separation(
     }
 }
 
+/// Runs the full-layout GLS separator over the CURRENT layout (every placed part movable — it samples
+/// the allowed rotation set and shoves neighbours), returning `true` iff it reached zero overlap.
+///
+/// Unlike [`run_separation`] (which seeds *unplaced* parts and only moves their colliding neighbours),
+/// this pressures **already-placed, non-overlapping** parts — which the separator otherwise never
+/// touches. It is the primitive the densification compaction (docs/04 Tier D) drives *after* shrinking
+/// the container: the shrink makes some placed parts overlap the smaller boundary / each other, and
+/// this pulls the whole arrangement inward to a tighter feasible packing.
+pub fn separate_layout(layout: &mut Layout, entities: &[Option<Item>], prng: &mut Prng) -> bool {
+    // A moderately stronger budget than the leftover-insertion `SEP_CONFIG`: compaction re-packs the
+    // whole layout against a tightening boundary, which benefits from more strikes (each rolls back to
+    // the incumbent but keeps the evolved GLS weights — the pressure that lets a wedged part jump).
+    // Opt-in (`Max`) so the extra cost is chosen. All integers — never a wall clock.
+    const DENSIFY_SEP: SepConfig = SepConfig {
+        sample: SampleConfig {
+            n_container_samples: 80,
+            n_focussed_samples: 40,
+            n_coord_descents: 3,
+        },
+        iter_no_imprv_limit: 200,
+        strike_limit: 6,
+    };
+    let mut tracker = CollisionTracker::new(layout);
+    separator::separate(layout, entities, &mut tracker, prng, DENSIFY_SEP)
+}
+
 /// Attempts to add one `item`: seed it (allowing overlap), separate the whole layout, and keep it iff
-/// the layout becomes feasible. Returns whether the item was kept.
+/// the layout becomes feasible. Returns whether the item was kept. `seed_samples`/`sep_cfg` are the
+/// effort-selected budgets ([`SEED_SAMPLES`]/[`SEP_CONFIG`] for `Full`).
 fn try_insert(
     layout: &mut Layout,
     entities: &[Option<Item>],
     item: &Item,
     prng: &mut Prng,
+    seed_samples: usize,
+    sep_cfg: SepConfig,
 ) -> bool {
     let snapshot = layout.save();
 
-    let Some(seed_dt) = search::lowest_overlap_pose(layout, item, prng, SEED_SAMPLES) else {
+    let Some(seed_dt) = search::lowest_overlap_pose(layout, item, prng, seed_samples) else {
         return false; // the item does not fit the container in any orientation at all
     };
     layout.place_item(item, seed_dt);
 
     let mut tracker = CollisionTracker::new(layout);
-    let feasible = separator::separate(layout, entities, &mut tracker, prng, SEP_CONFIG);
+    let feasible = separator::separate(layout, entities, &mut tracker, prng, sep_cfg);
 
     // `separate`'s boolean is advisory (it reflects the proxy/CDE tracker's `total_loss`); the exact
     // `Layout::is_feasible` is the sole arbiter we keep on. They can disagree only conservatively —
