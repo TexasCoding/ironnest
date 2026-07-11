@@ -64,29 +64,33 @@ fn main() {
     let sq = rect(10.0, 10.0);
     let items = vec![cone.clone(), sq.clone()];
     let qty = [6usize, 24];
-    let (cw, ch) = (240.0, 120.0);
-    let container = rect(cw, ch);
+    let (sheet_w, sheet_h) = (240.0, 120.0);
+    let container = rect(sheet_w, sheet_h);
     let rots: Vec<Vec<Scalar>> = vec![
         (0..8).map(|i| i as Scalar * 45.0).collect(),
         vec![0.0, 90.0, 180.0, 270.0],
     ];
 
     println!(
-        "--- density_remnant: {} cones + {} squares in {cw}x{ch} (all fit) ---",
+        "--- density_remnant: {} cones + {} squares in {sheet_w}x{sheet_h} (all fit) ---",
         qty[0], qty[1]
     );
 
-    for &(label, effort) in &[
-        ("Full", SeparationEffort::Full),
-        ("Max", SeparationEffort::Max),
+    for &(label, effort, restarts, col_w) in &[
+        ("Full w10 K=1", SeparationEffort::Full, 1usize, 10u32),
+        ("Full w3  K=1", SeparationEffort::Full, 1, 3),
+        ("Full w3  K=8", SeparationEffort::Full, 8, 3),
+        ("Max  w3  K=1", SeparationEffort::Max, 1, 3),
+        ("Max  w3  K=8", SeparationEffort::Max, 8, 3),
     ] {
         let cfg = NestConfig {
             min_sep: 0.0,
             seed: 1,
             budget: 1500,
-            restarts: 1,
+            restarts,
             strategy: PlacementStrategy::Nfp,
             separation_effort: effort,
+            column_weight: col_w,
         };
         let mut placed = 0usize;
         let mut used_x = (f64::INFINITY, f64::NEG_INFINITY);
@@ -95,13 +99,13 @@ fn main() {
         writeln!(
             svg,
             "<svg xmlns='http://www.w3.org/2000/svg' viewBox='-5 -5 {} {}'>",
-            cw + 10.0,
-            ch + 10.0
+            sheet_w + 10.0,
+            sheet_h + 10.0
         )
         .unwrap();
         writeln!(
             svg,
-            "<rect x='0' y='0' width='{cw}' height='{ch}' fill='#eef' stroke='#333'/>"
+            "<rect x='0' y='0' width='{sheet_w}' height='{sheet_h}' fill='#eef' stroke='#333'/>"
         )
         .unwrap();
         let ms = time_ms(|| {
@@ -132,16 +136,23 @@ fn main() {
         let used_w = used_x.1 - used_x.0;
         let used_h = used_y.1 - used_y.0;
         let used_area = used_w * used_h;
-        let sheet = cw * ch;
-        let path = format!("/tmp/nest_{}.svg", label.to_lowercase());
+        let sheet = sheet_w * sheet_h;
+        let slug = label
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>();
+        let path = format!("/tmp/nest_{slug}.svg");
         std::fs::write(&path, &svg).unwrap();
         println!(
-            "{label:<5} placed {placed:>3}  used {used_w:>6.1}x{used_h:<6.1} = {used_area:>8.0} ({:>4.1}% of sheet)  \
+            "{label:<14} placed {placed:>3}  used {used_w:>6.1}x{used_h:<6.1} = {used_area:>8.0} ({:>4.1}% of sheet)  \
              remnant {:>5.1}%  max_x {:>6.1}  {ms:>7.0} ms  -> {path}",
             used_area / sheet * 100.0,
             (sheet - used_area) / sheet * 100.0,
             used_x.1,
         );
     }
-    println!("(open /tmp/nest_full.svg and /tmp/nest_max.svg to compare)");
+    println!(
+        "(open /tmp/nest_*.svg to compare remnant / max_x — smaller max_x = more end remnant)"
+    );
 }

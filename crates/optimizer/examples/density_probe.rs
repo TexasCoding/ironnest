@@ -110,6 +110,13 @@ fn main() {
             restarts,
             strategy: strat,
             separation_effort: SeparationEffort::Full,
+            // Density-first column weight (docs/04 §4c): w=3 beats the historical 10 by ~2–3 pp
+            // on irregular/sector packs; sampling mode ignores this field.
+            column_weight: if matches!(strat, PlacementStrategy::Nfp) {
+                ironnest_optimizer::DENSITY_COLUMN_WEIGHT
+            } else {
+                10
+            },
         };
         let mut placed = [0usize; 2];
         let ms = time_ms(|| {

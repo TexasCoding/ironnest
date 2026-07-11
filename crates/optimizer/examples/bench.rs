@@ -257,6 +257,7 @@ fn nfp_cache_probe() {
         restarts: 1,
         strategy: ironnest_optimizer::PlacementStrategy::Nfp,
         separation_effort: ironnest_optimizer::SeparationEffort::Full,
+        column_weight: 10,
     };
     let mut pair_count = 0usize;
     let ms = best_ms(3, || {
@@ -294,6 +295,7 @@ fn nfp_probe(
             restarts: k,
             strategy: PlacementStrategy::Nfp,
             separation_effort: SeparationEffort::Full,
+            column_weight: 10,
         };
         let mut placed = 0usize;
         let mut placed_area = 0.0;

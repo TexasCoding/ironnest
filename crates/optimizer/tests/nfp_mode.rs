@@ -31,6 +31,7 @@ fn config(strategy: PlacementStrategy, min_sep: Scalar, seed: u64, restarts: usi
         restarts,
         strategy,
         separation_effort: SeparationEffort::Full,
+        column_weight: 10,
     }
 }
 
@@ -69,6 +70,7 @@ fn prepared_equals_nest_with_config_byte_for_byte() {
                     restarts,
                     strategy,
                     separation_effort: SeparationEffort::Full,
+                    column_weight: 10,
                 };
                 let via_config =
                     nest_with_config(&items, qty, container, &[], &rots, &cfg).unwrap();
@@ -108,6 +110,7 @@ fn prepared_fast_effort_matches_config_fast() {
         restarts: 1,
         strategy: PlacementStrategy::Nfp,
         separation_effort: SeparationEffort::Fast,
+        column_weight: 10,
     };
     let via_config = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
     let via_prepared = nest_with_prepared(

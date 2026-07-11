@@ -42,6 +42,7 @@ fn main() {
             restarts: 8,
             strategy: PlacementStrategy::Nfp,
             separation_effort: SeparationEffort::Full,
+            column_weight: 10,
         };
         let sol = nest_with_config(&items, &qty, &container, &[], &rots, &cfg).unwrap();
         let placed_area: Scalar = sol.placements.iter().map(|p| areas[p.item]).sum();

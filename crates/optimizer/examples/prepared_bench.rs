@@ -83,6 +83,7 @@ fn main() {
                 restarts: 1,
                 strategy: PlacementStrategy::Nfp,
                 separation_effort: SeparationEffort::Full,
+                column_weight: 10,
             };
             let sol = nest_with_config(&items, &qty, c, &[], &rots, &cfg).expect("in-domain");
             placed_a += sol.placements.len();

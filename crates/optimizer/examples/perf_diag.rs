@@ -92,6 +92,7 @@ fn main() {
                 restarts: 1,
                 strategy: strat,
                 separation_effort: effort,
+                column_weight: 10,
             };
             let mut placed = 0usize;
             let ms = time_ms(|| {

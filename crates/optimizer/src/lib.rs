@@ -86,6 +86,65 @@ pub struct NestSolution {
     pub unplaced: Vec<usize>,
 }
 
+/// Keep-best score for multi-start / densify. **Product goal: maximize usable remnant at the end of
+/// the sheet.** Lexicographic order (all `total_cmp`, determinism-safe):
+///
+/// 1. **higher** placed area — never drop a placeable part to "make remnant" (demand first);
+/// 2. **lower** `used_x_max` — LBF packs toward the low-x corner, so the free strip lives at high-x
+///    (the sheet end). Smaller right-edge ⇒ larger end remnant;
+/// 3. **lower** `used_y_max` — secondary packing-down.
+///
+/// On a full tie the earliest multi-start *k* wins (caller-side). Empty layouts score as zeros.
+#[derive(Clone, Copy, Debug)]
+struct NestScore {
+    placed_area: Scalar,
+    used_x_max: Scalar,
+    used_y_max: Scalar,
+}
+
+impl NestScore {
+    fn empty() -> Self {
+        Self {
+            placed_area: 0.0,
+            used_x_max: 0.0,
+            used_y_max: 0.0,
+        }
+    }
+
+    /// `true` iff `self` is a strictly better nest than `other` under the remnant-first order.
+    fn better_than(self, other: Self) -> bool {
+        match self.placed_area.total_cmp(&other.placed_area) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match self.used_x_max.total_cmp(&other.used_x_max) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => self.used_y_max.total_cmp(&other.used_y_max) == Ordering::Less,
+            },
+        }
+    }
+
+    /// Score a live layout: original-outline `areas` ranked by placement item-id, plus the packing's
+    /// high-side AABB edge from CD footprints (the remnant metric).
+    fn from_layout(layout: &Layout, areas: &[Scalar]) -> Self {
+        let placed_area: Scalar = layout
+            .placed_items
+            .values()
+            .map(|pi| areas.get(pi.item_id).copied().unwrap_or(0.0))
+            .sum();
+        let ((_, x_max), (_, y_max)) = used_extent(layout);
+        if layout.placed_items.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                placed_area,
+                used_x_max: x_max,
+                used_y_max: y_max,
+            }
+        }
+    }
+}
+
 /// One sheet for a multi-sheet nest: a boundary outline plus optional keep-out holes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sheet {
@@ -387,6 +446,9 @@ pub fn multistart_start(
             unplaced: all_unplaced(qty),
         };
     };
+    // Public reconstruct helper — area-only score is fine (callers that care about remnant use
+    // nest_with_config / multi-start entry points that thread original-outline areas).
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
     multistart_start_imported(
         &problem,
         qty,
@@ -397,7 +459,10 @@ pub fn multistart_start(
         PlacementStrategy::Sampling,
         None,
         SeparationEffort::Full,
+        nfp::DEFAULT_COLUMN_WEIGHT,
+        &areas,
     )
+    .0
 }
 
 /// [`multistart_start`] over an already-imported [`Problem`] — the form `run_starts` uses so the K
@@ -415,7 +480,9 @@ fn multistart_start_imported(
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
     effort: SeparationEffort,
-) -> NestSolution {
+    column_weight: u32,
+    areas: &[Scalar],
+) -> (NestSolution, NestScore) {
     nest_core_imported(
         problem,
         qty,
@@ -425,6 +492,8 @@ fn multistart_start_imported(
         strategy,
         nfp_cache,
         effort,
+        column_weight,
+        areas,
     )
 }
 
@@ -481,7 +550,30 @@ pub struct NestConfig {
     /// byte-identical shipped behavior. Added with a `Default` so existing `NestConfig { .. }`
     /// literals need `..Default::default()` — or set it explicitly.
     pub separation_effort: SeparationEffort,
+    /// LBF horizontal weight for NFP candidate ranking (`cost = column_weight · x_max + y_max`).
+    /// Historical default **10** (jagua) is **byte-identical** to every pre-column-weight golden.
+    /// Measured on irregular/sector packs, **3** packs tighter (~+2–3 pp util) by not over-forcing
+    /// strict left-columns (docs/04 §4c). Sampling mode currently ignores this (its LBF is still 10).
+    pub column_weight: u32,
 }
+
+impl Default for NestConfig {
+    fn default() -> Self {
+        Self {
+            min_sep: 0.0,
+            seed: 0,
+            budget: 1000,
+            restarts: 1,
+            strategy: PlacementStrategy::Sampling,
+            separation_effort: SeparationEffort::Full,
+            column_weight: nfp::DEFAULT_COLUMN_WEIGHT,
+        }
+    }
+}
+
+/// Recommended column weight for density-first NFP packs (docs/04 §4c). Not the default — the default
+/// stays at 10 for golden byte-identity; consumers that care about remnant/gaps should pass 3.
+pub const DENSITY_COLUMN_WEIGHT: u32 = 3;
 
 /// Errors from the strategy-bearing entry points. The sampling paths are infallible (malformed
 /// input degrades to an all-unplaced solution, unchanged); NFP mode HARD-ERRORS on out-of-domain
@@ -576,19 +668,9 @@ pub fn nest_with_config(
         config.strategy,
         cache.as_ref(),
         config.separation_effort,
+        config.column_weight,
     );
-    let mut best: Option<(NestSolution, Scalar)> = None;
-    for (sol, area) in runs {
-        let better = best
-            .as_ref()
-            .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
-        if better {
-            best = Some((sol, area));
-        }
-    }
-    Ok(best
-        .expect("restarts is clamped to >= 1, so at least one solution is produced")
-        .0)
+    Ok(keep_best_start(runs))
 }
 
 /// Multi-sheet nest with an explicit [`NestConfig`] (the [`nest_multi_multistart_per_item`]
@@ -671,19 +753,9 @@ pub fn nest_multi_with_config(
             config.strategy,
             cache.as_ref(),
             config.separation_effort,
+            config.column_weight,
         );
-        let mut best: Option<(NestSolution, Scalar)> = None;
-        for (sol, area) in runs {
-            let better = best
-                .as_ref()
-                .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
-            if better {
-                best = Some((sol, area));
-            }
-        }
-        let sol = best
-            .expect("restarts is clamped to >= 1, so at least one solution is produced")
-            .0;
+        let sol = keep_best_start(runs);
 
         for p in &sol.placements {
             remaining[p.item] -= 1;
@@ -800,6 +872,32 @@ pub fn nest_with_prepared(
     restarts: usize,
     separation_effort: SeparationEffort,
 ) -> Result<NestSolution, NestError> {
+    nest_with_prepared_weighted(
+        prepared,
+        qty,
+        container,
+        holes,
+        seed,
+        budget,
+        restarts,
+        separation_effort,
+        nfp::DEFAULT_COLUMN_WEIGHT,
+    )
+}
+
+/// Like [`nest_with_prepared`] but with an explicit LBF [`NestConfig::column_weight`].
+#[allow(clippy::too_many_arguments)]
+pub fn nest_with_prepared_weighted(
+    prepared: &PreparedParts,
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    seed: u64,
+    budget: u64,
+    restarts: usize,
+    separation_effort: SeparationEffort,
+    column_weight: u32,
+) -> Result<NestSolution, NestError> {
     assert_eq!(
         prepared.entities.len(),
         qty.len(),
@@ -856,19 +954,9 @@ pub fn nest_with_prepared(
         prepared.strategy,
         cache.as_ref(),
         separation_effort,
+        column_weight,
     );
-    let mut best: Option<(NestSolution, Scalar)> = None;
-    for (sol, area) in runs {
-        let better = best
-            .as_ref()
-            .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
-        if better {
-            best = Some((sol, area));
-        }
-    }
-    Ok(best
-        .expect("restarts is clamped to >= 1, so at least one solution is produced")
-        .0)
+    Ok(keep_best_start(runs))
 }
 
 /// The imported, placement-ready problem (the N1a import hoist — docs/03 §6): items, container,
@@ -1009,6 +1097,7 @@ fn nest_core(
             unplaced: all_unplaced(qty),
         };
     };
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
     nest_core_imported(
         &problem,
         qty,
@@ -1018,13 +1107,19 @@ fn nest_core(
         PlacementStrategy::Sampling,
         None,
         SeparationEffort::Full,
+        nfp::DEFAULT_COLUMN_WEIGHT,
+        &areas,
     )
+    .0
 }
 
 /// The placement pipeline over an already-imported [`Problem`] — one multi-start start's worth of
 /// work. Byte-identical to the pre-hoist `nest_core` for the same inputs (Sampling strategy).
 /// Under [`PlacementStrategy::Nfp`] the constructive phase is the NFP placer (docs/03 §5) over the
 /// shared prebuilt `nfp_cache`; the separation tail runs unchanged in both modes.
+///
+/// Returns the solution plus a [`NestScore`] (placed area + packing far-edge) so multi-start can
+/// keep the layout that leaves the largest end-of-sheet remnant.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn nest_core_imported(
     problem: &Problem,
@@ -1035,7 +1130,9 @@ fn nest_core_imported(
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
     effort: SeparationEffort,
-) -> NestSolution {
+    column_weight: u32,
+    areas: &[Scalar],
+) -> (NestSolution, NestScore) {
     let Problem {
         entities,
         container,
@@ -1120,6 +1217,7 @@ fn nest_core_imported(
                     &mut placed_obs,
                     &mut placed_per_type,
                     &mut stats,
+                    column_weight,
                 );
             }
             // Belt-and-braces (docs/03 §9.2): an NFP construction can never leave an infeasible
@@ -1128,6 +1226,11 @@ fn nest_core_imported(
                 layout.is_feasible(),
                 "NFP construction left an infeasible layout"
             );
+            // NOTE: a post-NFP `improve::compact` (BL slide) was measured and REJECTED for the
+            // default path (2026-07-10): it regressed over-subscribed util (86.6 → 85.8 % on the
+            // sector corpus) by rearranging a feasible construction into a worse basin for the sep
+            // tail. Remnant consolidation of already-feasible layouts is `SeparationEffort::Max`
+            // (densify) + multi-start remnant-first keep-best — not a free compact.
         }
     }
 
@@ -1143,6 +1246,30 @@ fn nest_core_imported(
         &mut placed_per_type,
         effort,
     );
+
+    // Post-separation NFP refill (docs/03 §13 Q5 — the GO density lever): separation can open
+    // contacts / free pockets by rearranging neighbours. Rebuild the integer obstacle list from the
+    // live layout and run one more NFP place_pass for still-unplaced demand. Cheap (region walk only
+    // for unplaced types) and placement-changing only when it actually seats more parts.
+    if strategy == PlacementStrategy::Nfp {
+        let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
+        let mut placed_obs = nfp::place::obstacles_from_layout(&layout, rotations_rad_per_item);
+        let mut stats = nfp::place::NfpPlaceStats::default();
+        nfp::place::place_pass(
+            &mut layout,
+            entities,
+            &order,
+            qty,
+            rotations_rad_per_item,
+            cache,
+            &mut prng,
+            budget,
+            &mut placed_obs,
+            &mut placed_per_type,
+            &mut stats,
+            column_weight,
+        );
+    }
 
     // Densification (`SeparationEffort::Max`, docs/04 Tier D): a REVISED compaction. An earlier
     // wall-squeeze keep-out was reverted (docs/02 §11.2, zero gain on rect/brick/pentagon/mixed) —
@@ -1160,7 +1287,30 @@ fn nest_core_imported(
             &mut prng,
             &mut placed_per_type,
         );
+        // After densify free-space opens on the real sheet — one more NFP refill if applicable.
+        if strategy == PlacementStrategy::Nfp {
+            let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
+            let mut placed_obs = nfp::place::obstacles_from_layout(&layout, rotations_rad_per_item);
+            let mut stats = nfp::place::NfpPlaceStats::default();
+            nfp::place::place_pass(
+                &mut layout,
+                entities,
+                &order,
+                qty,
+                rotations_rad_per_item,
+                cache,
+                &mut prng,
+                budget,
+                &mut placed_obs,
+                &mut placed_per_type,
+                &mut stats,
+                column_weight,
+            );
+        }
     }
+
+    // Score BEFORE extract — CD footprints give the true packing far-edge (remnant metric).
+    let score = NestScore::from_layout(&layout, areas);
 
     let placements = extract_placements(&layout, entities);
 
@@ -1171,10 +1321,13 @@ fn nest_core_imported(
         }
     }
 
-    NestSolution {
-        placements,
-        unplaced,
-    }
+    (
+        NestSolution {
+            placements,
+            unplaced,
+        },
+        score,
+    )
 }
 
 /// Densification steps: how many times the used span is shrunk (compounding [`DENSIFY_SHRINK`]). The
@@ -1247,11 +1400,14 @@ fn densify(
 
     let mut best = layout.save();
     let mut best_ppt = placed_per_type.to_vec();
-    // Keep-best objective (docs/04 Tier D): the goal is to leave the largest usable REMNANT, so
-    // maximize placed area first (never drop a required part), then MINIMIZE the used bounding box —
-    // a smaller occupied region leaves more contiguous sheet. Higher area wins; equal area, smaller
-    // used bbox wins.
-    let (mut best_area, mut best_used) = (placed_cd_area(layout), placed_used_bbox_area(layout));
+    // Keep-best: same remnant-first order as multi-start ([`NestScore`]) — max placed area, then
+    // minimize the packing's high-side edge so the free strip at the sheet end is as large as
+    // possible. `areas` for densify use CD footprint areas (rigid-invariant; same ranking intent).
+    let densify_areas: Vec<Scalar> = entities
+        .iter()
+        .map(|e| e.as_ref().map_or(0.0, |it| it.shape_cd.area))
+        .collect();
+    let mut best_score = NestScore::from_layout(layout, &densify_areas);
 
     // Shrink RELATIVE TO THE USED SPAN, not the whole sheet: `base` is the scale factor that
     // reproduces the current used extent along the compaction axis, so the first step already lands
@@ -1290,20 +1446,11 @@ fn densify(
                 placed_per_type,
                 SeparationEffort::Full,
             );
-            let area = placed_cd_area(layout);
-            let used = placed_used_bbox_area(layout);
-            // Lexicographic keep-best via `total_cmp` (determinism-safe, as the multi-start reduction):
-            // more placed area wins; equal area, smaller used region (bigger remnant) wins.
-            let better = match area.total_cmp(&best_area) {
-                Ordering::Greater => true,
-                Ordering::Equal => used < best_used,
-                Ordering::Less => false,
-            };
-            if better {
+            let score = NestScore::from_layout(layout, &densify_areas);
+            if score.better_than(best_score) {
                 best = layout.save();
                 best_ppt.copy_from_slice(placed_per_type);
-                best_area = area;
-                best_used = used;
+                best_score = score;
             }
             // keep shrinking for more pressure
         } else {
@@ -1315,12 +1462,6 @@ fn densify(
     }
     layout.restore(&best);
     placed_per_type.copy_from_slice(&best_ppt);
-}
-
-/// Total CD-footprint area currently placed in the layout (rigid-invariant `pi.shape.area` sum, in
-/// deterministic slot order).
-fn placed_cd_area(layout: &Layout) -> Scalar {
-    layout.placed_items.values().map(|pi| pi.shape.area).sum()
 }
 
 /// The `((x_min, x_max), (y_min, y_max))` extent of every placed part's footprint — the "used
@@ -1348,17 +1489,12 @@ fn used_extent(layout: &Layout) -> ((Scalar, Scalar), (Scalar, Scalar)) {
     }
 }
 
-/// Area of the bounding box enclosing every placed part — minimizing it maximizes the usable remnant.
-fn placed_used_bbox_area(layout: &Layout) -> Scalar {
-    let (x, y) = used_extent(layout);
-    (x.1 - x.0) * (y.1 - y.0)
-}
-
-/// Runs the nest from `n_starts` decorrelated seeds and returns the **densest** result — the
-/// deterministic best-of-K "multi-start". A single greedy construction lands in a *seed-dependent
-/// basin*; sweeping several seeds and keeping the best lifts packing on heterogeneous parts (measured:
-/// 13×7 bricks 91.9 % → 95.5 % at K=16) at no determinism cost. Applies **one** rotation set to every
-/// item; for a per-item set use [`nest_multistart_per_item`].
+/// Runs the nest from `n_starts` decorrelated seeds and returns the **best** result under the
+/// remnant-first order ([`NestScore`]: max placed area, then min packing far-edge so the free strip
+/// at the sheet end is as large as possible). A single greedy construction lands in a
+/// *seed-dependent basin*; sweeping several seeds and keeping the best lifts packing on
+/// heterogeneous parts (measured: 13×7 bricks 91.9 % → 95.5 % at K=16) at no determinism cost.
+/// Applies **one** rotation set to every item; for a per-item set use [`nest_multistart_per_item`].
 ///
 /// * `n_starts` — number of independent constructions (clamped to ≥ 1). **`n_starts == 1` is
 ///   byte-identical to [`nest`]** with the same seed, so the existing determinism golden is untouched.
@@ -1376,9 +1512,10 @@ fn placed_used_bbox_area(layout: &Layout) -> Scalar {
 /// explored — the old best-of-K is a floor for the new best-of-2K at the same seed.
 ///
 /// Determinism: each start is a byte-stable pipeline whose insertion order is a pure function of
-/// `(seed, k, inputs)`; the keep-best reduction maximises the total placed **area** (a
-/// deterministic, fixed-order float sum compared via `total_cmp`) and keeps the earliest *k* on a
-/// tie — the chosen layout is byte-identical for the same arguments.
+/// `(seed, k, inputs)`; the keep-best reduction is **remnant-first** ([`NestScore`]: max placed area,
+/// then min packing far-edge `used_x_max` / `used_y_max` so the free strip at the sheet end is as
+/// large as possible) and keeps the earliest *k* on a full tie — the chosen layout is byte-identical
+/// for the same arguments.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn nest_multistart(
@@ -1443,20 +1580,22 @@ pub fn nest_multistart_per_item(
     };
 
     // Run the K independent starts (sequentially by default; on threads under the `parallel` feature —
-    // byte-identical either way). Returned as `(solution, placed_area)` in k = 0..starts order.
+    // byte-identical either way). Returned as `(solution, NestScore)` in k = 0..starts order.
     let runs = run_starts(&problem, qty, seed, budget, starts, &areas);
+    keep_best_start(runs)
+}
 
-    // Keep-best reduction in canonical k order: strictly-greater placed area wins, an exact tie keeps
-    // the earliest k (lowest seed offset). A single `total_cmp` per step on each solution's own
-    // canonical area sum — no cross-solution/cross-thread float reduction — so the chosen layout is
-    // byte-identical for the same arguments, sequential or parallel.
-    let mut best: Option<(NestSolution, Scalar)> = None;
-    for (sol, area) in runs {
+/// Keep-best reduction in canonical *k* order: remnant-first [`NestScore`] (max area, then min
+/// packing far-edge). An exact score tie keeps the earliest *k*. Pure function of the run list —
+/// no cross-thread float reduction.
+fn keep_best_start(runs: Vec<(NestSolution, NestScore)>) -> NestSolution {
+    let mut best: Option<(NestSolution, NestScore)> = None;
+    for (sol, score) in runs {
         let better = best
             .as_ref()
-            .is_none_or(|(_, best_area)| area.total_cmp(best_area) == Ordering::Greater);
+            .is_none_or(|(_, best_score)| score.better_than(*best_score));
         if better {
-            best = Some((sol, area));
+            best = Some((sol, score));
         }
     }
     best.expect("n_starts is clamped to >= 1, so at least one solution is produced")
@@ -1464,7 +1603,7 @@ pub fn nest_multistart_per_item(
 }
 
 /// Runs `starts` independent constructions over one shared imported [`Problem`], start *k* at
-/// `seed.wrapping_add(k)`, returning `(solution, placed_area)` in `0..starts` order.
+/// `seed.wrapping_add(k)`, returning `(solution, NestScore)` in `0..starts` order.
 /// **Sequential** build: a plain loop.
 #[cfg(not(feature = "parallel"))]
 #[allow(clippy::too_many_arguments)]
@@ -1478,10 +1617,11 @@ fn run_starts_with(
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
     effort: SeparationEffort,
-) -> Vec<(NestSolution, Scalar)> {
+    column_weight: u32,
+) -> Vec<(NestSolution, NestScore)> {
     (0..starts as u64)
         .map(|k| {
-            let sol = multistart_start_imported(
+            multistart_start_imported(
                 problem,
                 qty,
                 seed,
@@ -1491,14 +1631,14 @@ fn run_starts_with(
                 strategy,
                 nfp_cache,
                 effort,
-            );
-            let area = placed_area(&sol, areas);
-            (sol, area)
+                column_weight,
+                areas,
+            )
         })
         .collect()
 }
 
-/// The Sampling-mode shim (the pre-NFP `run_starts` semantics, byte-frozen).
+/// The Sampling-mode shim (the pre-NFP `run_starts` semantics, byte-frozen for K=1).
 fn run_starts(
     problem: &Problem,
     qty: &[usize],
@@ -1506,7 +1646,7 @@ fn run_starts(
     budget: u64,
     starts: usize,
     areas: &[Scalar],
-) -> Vec<(NestSolution, Scalar)> {
+) -> Vec<(NestSolution, NestScore)> {
     run_starts_with(
         problem,
         qty,
@@ -1517,11 +1657,12 @@ fn run_starts(
         PlacementStrategy::Sampling,
         None,
         SeparationEffort::Full,
+        nfp::DEFAULT_COLUMN_WEIGHT,
     )
 }
 
 /// Runs `starts` independent constructions concurrently on scoped threads (one per start), returning
-/// `(solution, placed_area)` in `0..starts` order — **byte-identical** to the sequential build: each
+/// `(solution, NestScore)` in `0..starts` order — **byte-identical** to the sequential build: each
 /// start is the self-contained [`multistart_start_imported`] (own PRNG, own `Layout`; the shared
 /// [`Problem`] is IMMUTABLE — no interior mutability — so no shared *mutable* state crosses threads;
 /// the identical per-start seed + order policy as the sequential build), the results are collected
@@ -1542,7 +1683,8 @@ fn run_starts_with(
     strategy: PlacementStrategy,
     nfp_cache: Option<&nfp::NfpCache>,
     effort: SeparationEffort,
-) -> Vec<(NestSolution, Scalar)> {
+    column_weight: u32,
+) -> Vec<(NestSolution, NestScore)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..starts as u64)
             .map(|k| {
@@ -1552,7 +1694,7 @@ fn run_starts_with(
                     // drift. The `Problem` and the optional `NfpCache` cross the threads as
                     // immutable references (no interior mutability — the sanctioned-exception
                     // argument, docs/03 §6/§8 rule 9). `effort` is `Copy`, captured per start.
-                    let sol = multistart_start_imported(
+                    multistart_start_imported(
                         problem,
                         qty,
                         seed,
@@ -1562,9 +1704,9 @@ fn run_starts_with(
                         strategy,
                         nfp_cache,
                         effort,
-                    );
-                    let area = placed_area(&sol, areas);
-                    (sol, area)
+                        column_weight,
+                        areas,
+                    )
                 })
             })
             .collect();
@@ -1783,12 +1925,6 @@ fn polygon_area(outline: &[[Scalar; 2]]) -> Scalar {
         acc += outline[i][0] * outline[j][1] - outline[j][0] * outline[i][1];
     }
     (0.5 * acc).abs()
-}
-
-/// Total placed area of a solution = Σ area(item) over its placements, summed in the solution's own
-/// (deterministic) placement order. The multi-start objective — higher = denser packing / utilization.
-fn placed_area(sol: &NestSolution, areas: &[Scalar]) -> Scalar {
-    sol.placements.iter().map(|p| areas[p.item]).sum()
 }
 
 /// Every requested instance, marked unplaced (used when the container itself fails to import).

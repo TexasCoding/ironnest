@@ -272,7 +272,8 @@ fn dump() -> String {
     // keeps start k=2 — the trailing jittered block of the contiguous-block policy (verified:
     // per-start placed areas [646, 646, 673]). This case is the cross-platform byte-stability PROOF
     // for the jittered path (`start_order_policy`), which the all-placing `multistart-mixed` case
-    // above can never exercise (its starts tie and the earliest-k canonical start always wins).
+    // above cannot: its starts tie on placed area, so the remnant-first `NestScore` tie-break
+    // (min used_x_max) — not the insertion-order diversification — decides that case's winner.
     writeln!(out, "# multistart-overflow").unwrap();
     let mo = nest_multistart(
         &[rect(13.0, 7.0), rect(10.0, 10.0)],
@@ -301,6 +302,7 @@ fn dump() -> String {
         restarts: 1,
         strategy: PlacementStrategy::Nfp,
         separation_effort: SeparationEffort::Full,
+        column_weight: 10,
     };
     let per_item = |n: usize| -> Vec<Vec<Scalar>> { (0..n).map(|_| CARDINAL.to_vec()).collect() };
 
@@ -395,6 +397,7 @@ fn dump() -> String {
             restarts: 3,
             strategy: PlacementStrategy::Nfp,
             separation_effort: SeparationEffort::Full,
+            column_weight: 10,
         },
     )
     .expect("in-domain");
@@ -438,6 +441,7 @@ fn dump() -> String {
         restarts: 1,
         strategy: PlacementStrategy::Nfp,
         separation_effort: SeparationEffort::Fast,
+        column_weight: 10,
     };
     let sol =
         nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
@@ -452,6 +456,32 @@ fn dump() -> String {
     let (items, q, cont) = fast_cfg(30.01, 12);
     let sol =
         nest_with_config(&items, &q, &cont, &[], &per_item(1), &nfp_fast(7)).expect("in-domain");
+    write_solution(&mut out, &sol.placements, &sol.unplaced);
+
+    // Max densification tier (`SeparationEffort::Max`, docs/04 Tier D): a small all-fit pack with
+    // horizontal slack — densify shrinks the sheet toward its corner and re-separates the whole
+    // layout (moving already-placed parts + sampling rotations) to compact the pack and enlarge the
+    // end remnant, then refills. A DELIBERATELY placement-changing tier; this case pins its
+    // cross-platform byte-identity contract (the shrink/separate/refill loop is a pure function of
+    // the seeded PRNG + integer geometry).
+    writeln!(out, "# nfp-max-densify").unwrap();
+    let sol = nest_with_config(
+        &[rect(18.0, 8.0), rect(8.0, 8.0)],
+        &[4, 8],
+        &rect(90.0, 20.0),
+        &[],
+        &per_item(2),
+        &NestConfig {
+            min_sep: 0.0,
+            seed: 5,
+            budget: 400,
+            restarts: 1,
+            strategy: PlacementStrategy::Nfp,
+            separation_effort: SeparationEffort::Max,
+            column_weight: 10,
+        },
+    )
+    .expect("in-domain");
     write_solution(&mut out, &sol.placements, &sol.unplaced);
 
     out

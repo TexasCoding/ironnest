@@ -53,6 +53,7 @@ pub(crate) fn place_pass(
     placed: &mut Vec<PlacedObstacle>,
     placed_per_type: &mut [usize],
     stats: &mut NfpPlaceStats,
+    column_weight: u32,
 ) {
     for &t in order {
         let Some(item) = entities[t].as_ref() else {
@@ -75,6 +76,7 @@ pub(crate) fn place_pass(
                 placed,
                 stats,
                 &mut buffer,
+                column_weight,
             ) {
                 placed_per_type[t] += 1;
             } else {
@@ -82,6 +84,32 @@ pub(crate) fn place_pass(
             }
         }
     }
+}
+
+/// Rebuilds the integer obstacle list from the live layout (post-separation / post-densify).
+/// Used by the post-sep NFP refill and the local re-pack compact (docs/03 §13 Q5, docs/04).
+pub(crate) fn obstacles_from_layout(
+    layout: &Layout,
+    rotations_rad: &[Vec<Scalar>],
+) -> Vec<PlacedObstacle> {
+    let mut out = Vec::with_capacity(layout.placed_items.len());
+    for pi in layout.placed_items.values() {
+        let rot = pi.d_transf.rotation();
+        // Rotations on placed items are bit-identical to a member of the allowed set.
+        #[allow(clippy::float_cmp)] // exact identity by construction
+        let rot_idx = rotations_rad[pi.item_id]
+            .iter()
+            .position(|&v| v == rot)
+            .expect("placed rotation must come from the allowed set");
+        let (tx, ty) = pi.d_transf.translation();
+        out.push(PlacedObstacle {
+            item_id: pi.item_id,
+            rot_idx,
+            tx: quantize(tx),
+            ty: quantize(ty),
+        });
+    }
+    out
 }
 
 /// Places one instance of type `t`: NFP candidate walk first, sampling fallback second.
@@ -98,6 +126,7 @@ fn try_place_one(
     placed: &mut Vec<PlacedObstacle>,
     stats: &mut NfpPlaceStats,
     buffer: &mut SPolygon,
+    column_weight: u32,
 ) -> bool {
     // Candidates across the allowed rotations, merged under the exact lexicographic tie-break
     // (cost, rot_idx, x, y) — docs/03 §5.2.
@@ -105,7 +134,7 @@ fn try_place_one(
     let mut cands: Vec<(i64, usize, i64, i64)> = Vec::new();
     for r in 0..n_rots {
         let region = cache.feasible_region(t, r, placed);
-        let rot_cands = candidates(&region, cache.loss_offsets(t, r));
+        let rot_cands = candidates(&region, cache.loss_offsets(t, r), column_weight);
         cands.reserve(rot_cands.len());
         for (cost, x, y) in rot_cands {
             cands.push((cost, r, x, y));
@@ -132,6 +161,9 @@ fn try_place_one(
     // Sampling fallback — today's constructive path verbatim (search + drop-slide); the settled
     // pose is quantized ONCE (the second sanctioned quantization site, docs/03 §8 rule 2) so the
     // part participates in subsequent region queries as an obstacle.
+    if budget == 0 {
+        return false;
+    }
     if let Some(transf) = search::search(layout.cde(), item, &rotations_rad[t], prng, budget) {
         let settled = improve::place_dropped(layout, item, transf);
         let rot = settled.rotation();

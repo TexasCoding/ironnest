@@ -16,7 +16,7 @@ use ironnest_core::{
     nest_multi_multistart_per_item as nest_multi_multistart_impl,
     nest_multi_per_item as nest_multi_impl, nest_multi_with_config,
     nest_multistart_per_item as nest_multistart_impl, nest_per_item as nest_impl, nest_with_config,
-    nest_with_prepared, prepare as core_prepare,
+    nest_with_prepared_weighted, prepare as core_prepare,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -211,6 +211,13 @@ fn parse_separation_effort(effort: &str) -> PyResult<SeparationEffort> {
 ///       (but still fully feasible) layout — it is a distinct, still cross-platform byte-identical
 ///       result, not the ``"full"`` one. Recommended when the caller re-validates every layout and
 ///       cares about wall-clock. Raises ``ValueError`` on any other value.
+///     * ``"max"`` — ``"full"`` plus a densification pass that shrinks the used region (closes gaps
+///       between already-placed parts). Highest density, highest cost.
+/// column_weight : int, optional
+///     LBF horizontal weight for NFP candidate ranking (``cost = column_weight * x_max + y_max``).
+///     Default **10** is byte-identical to every prior release. **3** packs irregular / sector parts
+///     tighter (measured +2–3 pp util on cone+square packs) by not over-forcing strict left-columns.
+///     Sampling mode currently ignores this.
 ///
 /// Returns
 /// -------
@@ -221,7 +228,7 @@ fn parse_separation_effort(effort: &str) -> PyResult<SeparationEffort> {
 ///
 /// The same arguments always produce a byte-identical result.
 #[pyfunction]
-#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full"))]
+#[pyo3(signature = (items, qty, container, holes, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full", column_weight=10))]
 #[allow(clippy::needless_pass_by_value)] // PyO3 marshals owned Vecs out of the Python objects
 #[allow(clippy::too_many_arguments)] // injected `py` GIL token + the oracle's input surface (mirrors the Rust API)
 fn nest(
@@ -237,6 +244,7 @@ fn nest(
     restarts: usize,
     strategy: &str,
     separation_effort: &str,
+    column_weight: u32,
 ) -> PyResult<(Vec<PyPlacement>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -266,15 +274,20 @@ fn nest(
             // byte-for-byte and NFP routes through the config entry point (docs/03) — every existing
             // golden holds. A non-default `separation_effort` is placement-changing, so it routes
             // through the config path for BOTH strategies (nest_with_config handles Sampling too).
+            // Default path (sampling + full effort + column_weight=10) keeps the historical
+            // frozen branches so existing goldens / callers stay byte-identical. Any non-default
+            // column_weight or effort routes through nest_with_config.
             match strategy {
                 PlacementStrategy::Sampling
-                    if effort == SeparationEffort::Full && restarts <= 1 =>
+                    if effort == SeparationEffort::Full && restarts <= 1 && column_weight == 10 =>
                 {
                     Ok(nest_impl(
                         &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
                     ))
                 }
-                PlacementStrategy::Sampling if effort == SeparationEffort::Full => {
+                PlacementStrategy::Sampling
+                    if effort == SeparationEffort::Full && column_weight == 10 =>
+                {
                     Ok(nest_multistart_impl(
                         &items, &qty, &container, &holes, min_sep, &rotations, seed, budget,
                         restarts,
@@ -293,6 +306,7 @@ fn nest(
                         restarts,
                         strategy,
                         separation_effort: effort,
+                        column_weight,
                     },
                 ),
             }
@@ -333,7 +347,7 @@ fn nest(
 /// Each sheet is nested with a seed derived deterministically from `seed`, so the result is
 /// byte-identical for the same arguments.
 #[pyfunction]
-#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full"))]
+#[pyo3(signature = (items, qty, sheets, min_sep, rotations, seed, budget, restarts=1, strategy="sampling", separation_effort="full", column_weight=10))]
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::too_many_arguments)] // `py` is the injected GIL token (not an oracle input); the rest are the oracle's input surface
 fn nest_multi(
@@ -348,6 +362,7 @@ fn nest_multi(
     restarts: usize,
     strategy: &str,
     separation_effort: &str,
+    column_weight: u32,
 ) -> PyResult<(Vec<Vec<PyPlacement>>, Vec<usize>)> {
     if items.len() != qty.len() {
         return Err(PyValueError::new_err(format!(
@@ -370,14 +385,20 @@ fn nest_multi(
 
     // Release the GIL for the solve — see the note in `nest` for the why and the safety argument.
     // `restarts <= 1` is the historical single-start spill; `> 1` packs each sheet best-of-K. A
-    // non-default `separation_effort` is placement-changing and routes through the config path for
-    // both strategies (the `Full` default keeps the historical branches byte-for-byte).
+    // non-default `separation_effort` / `column_weight` is placement-changing and routes through the
+    // config path (the defaults keep the historical branches byte-for-byte).
     let solution = py
         .detach(|| match strategy {
-            PlacementStrategy::Sampling if effort == SeparationEffort::Full && restarts <= 1 => Ok(
-                nest_multi_impl(&items, &qty, &sheets, min_sep, &rotations, seed, budget),
-            ),
-            PlacementStrategy::Sampling if effort == SeparationEffort::Full => {
+            PlacementStrategy::Sampling
+                if effort == SeparationEffort::Full && restarts <= 1 && column_weight == 10 =>
+            {
+                Ok(nest_multi_impl(
+                    &items, &qty, &sheets, min_sep, &rotations, seed, budget,
+                ))
+            }
+            PlacementStrategy::Sampling
+                if effort == SeparationEffort::Full && column_weight == 10 =>
+            {
                 Ok(nest_multi_multistart_impl(
                     &items, &qty, &sheets, min_sep, &rotations, seed, budget, restarts,
                 ))
@@ -394,6 +415,7 @@ fn nest_multi(
                     restarts,
                     strategy,
                     separation_effort: effort,
+                    column_weight,
                 },
             ),
         })
@@ -435,7 +457,7 @@ impl PyPreparedParts {
     /// container, ``seed``, ``budget``, ``restarts`` and ``separation_effort`` are per call — the
     /// heavy container-independent precompute is reused. ``min_sep`` and ``strategy`` were fixed at
     /// [`prepare`] time. Returns ``(placements, unplaced)`` exactly as [`nest`].
-    #[pyo3(signature = (qty, container, holes, seed, budget, restarts=1, separation_effort="full"))]
+    #[pyo3(signature = (qty, container, holes, seed, budget, restarts=1, separation_effort="full", column_weight=10))]
     #[allow(clippy::needless_pass_by_value)]
     #[allow(clippy::too_many_arguments)]
     fn nest(
@@ -448,6 +470,7 @@ impl PyPreparedParts {
         budget: u64,
         restarts: usize,
         separation_effort: &str,
+        column_weight: u32,
     ) -> PyResult<(Vec<PyPlacement>, Vec<usize>)> {
         if qty.len() != self.n_items {
             return Err(PyValueError::new_err(format!(
@@ -461,7 +484,7 @@ impl PyPreparedParts {
         // data out, no threads inside the solve).
         let solution = py
             .detach(|| {
-                nest_with_prepared(
+                nest_with_prepared_weighted(
                     &self.inner,
                     &qty,
                     &container,
@@ -470,6 +493,7 @@ impl PyPreparedParts {
                     budget,
                     restarts,
                     effort,
+                    column_weight,
                 )
             })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;

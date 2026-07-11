@@ -318,6 +318,39 @@ squeeze runs only on **unplaced** parts). Findings:
    200×60 = 95 squares, but 200.5×60.5 = 120 (99 %). Real sheets have `edge_margin` slack, so it never
    bites; not the image's cause.
 
+### 4c′ — Product goal: maximize remnant at the sheet end
+
+**Any nest's end goal is the largest usable remnant at the end of the sheet** (a clean free strip after
+the packing, not merely high utilization of an over-subscribed demand). Operationalized as a
+lexicographic keep-best score ([`NestScore`] in `lib.rs`):
+
+1. **Maximize placed area** — never drop a placeable part to "make remnant".
+2. **Minimize `used_x_max`** — LBF packs toward the low-x corner; free sheet lives at high-x.
+3. **Minimize `used_y_max`** — secondary packing-down.
+4. Earliest multi-start *k* on a full tie.
+
+This score drives multi-start keep-best (all entry points) and densify's keep-best. `K=1` is
+byte-identical to the previous area-only reduction (no competing starts). `K>1` is
+placement-changing when two starts place equal area but different far-edges — deliberately, because
+the product prefers the tighter end-remnant. Use `restarts≥8` + `column_weight=3` +
+`separation_effort="max"` for remnant-critical jobs.
+
+### 4c″ — Shipped 2026-07-10 follow-up (independent re-measure, branch `perf/nfp-density-and-speed`)
+
+Reproduced the sector corpus and **did not trust** the earlier "nothing left" conclusion. Results:
+
+| lever | result | ship? |
+|---|---|---|
+| **`NestConfig.column_weight` (opt-in, default 10)** | NFP cone+square K=1: **83.3 % → 86.6 %** at `w=3` (+3.3 pp, +8 squares). Fast path still holds the gain (81.6 → 85.8). Goldens untouched at default 10. | **SHIPPED** — Rust `column_weight` + `DENSITY_COLUMN_WEIGHT=3`; Python `column_weight=` kwarg on `nest` / `nest_multi` / `PreparedParts.nest` |
+| **Post-separation NFP refill** (docs/03 §13 Q5) | Rebuilds integer obstacles from the live layout after `run_separation` (+ after Max densify) and runs one more NFP `place_pass`. No-op when the sheet is already full (goldens byte-identical). Seats parts into pockets sep opens. | **SHIPPED** (always on for NFP) |
+| **Local NFP re-pack** (remove each part, re-place at LBF-best NFP pose) | **REJECTED**: at `w=10` regressed util **83.3 → 82.5 %** by rearranging a feasible construction into a worse basin for the sep tail. Do not re-try without a keep-best guard. | no |
+| **Finer rotations / more restarts alone** | Confirmed dead for sector tightness once `w=3` is on (K=4 = K=1 = 86.6 %). | no |
+| **Remnant-first multi-start keep-best** (`NestScore`) | Max placed area, then min packing far-edge (`used_x_max`, `used_y_max`). `K=1` byte-identical; `K>1` prefers tighter end remnant when areas tie (re-blessed `multistart-mixed` golden). Measured: Max+w3 **K=1 max_x 103.6 / remnant 56.8 %** → **K=8 max_x 103.4 / remnant 57.0 %**. | **SHIPPED** |
+| **Post-NFP BL compact** | **REJECTED** — regressed over-subscribed util 86.6→85.8 %. Remnant of feasible layouts is Max densify, not free compact. | no |
+| **Recommended consumer settings** | **Remnant-critical (all parts fit):** `strategy="nfp"`, `column_weight=3`, `restarts≥8`, `separation_effort="max"`. **Over-subscribed / wall-clock:** same + `separation_effort="fast"`. | docs |
+
+Performance posture is unchanged from §5: sep tail dominates; use `SeparationEffort::Fast` (15–18×) and `PreparedParts` (11.8× part-in-part). There is still **no free byte-identical 10×** for a single over-subscribed start — the work is inherent.
+
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 
 1. ~~**Tier 1 (proxy caching + CDE tuning)**~~ — **measured a wash** (§4). Ruled out; the sep tail is
