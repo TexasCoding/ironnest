@@ -465,6 +465,51 @@ pub fn multistart_start(
     .0
 }
 
+/// [`multistart_start`] plus the engine's remnant-first keep-best score, as the tuple
+/// `(placed_area, used_x_max, used_y_max)` — the exact [`NestScore`] fields the multi-start reduction
+/// ranks on. Doc-hidden test hook so `parallel_multistart_equals_independent_sequential_best` can
+/// mirror the engine's *actual* reduction (not an area-only proxy). NOT a stable API.
+#[doc(hidden)]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn multistart_start_scored(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    min_sep: Scalar,
+    rotations_deg: &[Vec<Scalar>],
+    seed: u64,
+    budget: u64,
+    k: u64,
+    starts: u64,
+) -> (NestSolution, (Scalar, Scalar, Scalar)) {
+    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
+        return (
+            NestSolution {
+                placements: vec![],
+                unplaced: all_unplaced(qty),
+            },
+            (0.0, 0.0, 0.0),
+        );
+    };
+    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
+    let (sol, score) = multistart_start_imported(
+        &problem,
+        qty,
+        seed,
+        budget,
+        k,
+        starts,
+        PlacementStrategy::Sampling,
+        None,
+        SeparationEffort::Full,
+        nfp::DEFAULT_COLUMN_WEIGHT,
+        &areas,
+    );
+    (sol, (score.placed_area, score.used_x_max, score.used_y_max))
+}
+
 /// [`multistart_start`] over an already-imported [`Problem`] — the form `run_starts` uses so the K
 /// starts share ONE import (the N1a hoist). Import is a pure function, so this is byte-identical
 /// to `multistart_start`'s own import for the same raw inputs; the per-start seed and order-policy

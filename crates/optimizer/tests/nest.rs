@@ -168,26 +168,27 @@ fn multistart_never_worse_than_a_single_start() {
 #[test]
 fn parallel_multistart_equals_independent_sequential_best() {
     // Under --features parallel, nest_multistart runs the K starts on threads. It must equal an
-    // INDEPENDENT sequential best-of-K computed here from `multistart_start` (the doc(hidden)
-    // single-start hook — the same per-start seed + insertion-order policy the engine uses, so the
-    // reconstruction stays honest now that odd-k starts jitter their insertion order). TWO part
-    // types at overflow demand ⇒ the starts genuinely differ and the reduction is a real area
-    // argmax, not an everything-ties shortcut. This is the local parallel==sequential
-    // byte-identity check; the cross-platform proof is the golden run under --features parallel.
-    use ironnest_optimizer::multistart_start;
+    // INDEPENDENT sequential best-of-K computed here from `multistart_start_scored` (the doc(hidden)
+    // single-start hook that returns each start's exact `NestScore` — the same per-start seed +
+    // insertion-order policy the engine uses, and the same remnant-first reduction). TWO part types
+    // at overflow demand ⇒ the starts genuinely differ, so the reduction is a real remnant-first
+    // best-of-K (max placed area, then min used_x_max), not an everything-ties shortcut. This is the
+    // local parallel==sequential byte-identity check; the cross-platform proof is the golden run
+    // under --features parallel.
+    use ironnest_optimizer::multistart_start_scored;
     let items = vec![rect(13.0, 7.0), rect(10.0, 10.0)];
     let qty = [12usize, 6]; // 1092 + 600 = 1692 in 40×40 = 1600 → guaranteed unplaced tail
-    // These literals must equal the engine's shoelace `polygon_area` of the outlines BIT-FOR-BIT
-    // for the argmax mirror below to be exact. They do: integer-coordinate rects are exact in f64
-    // (0.5·|Σ cross| = w·h with no rounding). Recheck if the items above ever change.
-    let areas = [91.0, 100.0];
     let container = rect(40.0, 40.0);
     let rotations = vec![CARDINAL.to_vec(), CARDINAL.to_vec()];
     let (k, budget, seed) = (4u64, 700u64, 1u64);
 
-    let mut manual: Option<(ironnest_optimizer::NestSolution, f64)> = None;
+    // Reconstruct the engine's remnant-first best-of-K from the scored single-start hook. Each start
+    // returns the exact `NestScore` tuple `(placed_area, used_x_max, used_y_max)` the engine ranks on,
+    // so this mirrors `keep_best_start` / `NestScore::better_than` EXACTLY: strictly-more placed area
+    // wins; equal area → lower used_x_max; equal → lower used_y_max; earliest k on a full tie.
+    let mut manual: Option<(ironnest_optimizer::NestSolution, (f64, f64, f64))> = None;
     for ki in 0..k {
-        let sol = multistart_start(
+        let (sol, score) = multistart_start_scored(
             &items,
             &qty,
             &container,
@@ -199,14 +200,20 @@ fn parallel_multistart_equals_independent_sequential_best() {
             ki,
             k,
         );
-        // Iterate k ascending, replace only on STRICTLY-more placed AREA (summed in the solution's
-        // own placement order) → earliest k on a tie, exactly as the engine's reduction does.
-        let area: f64 = sol.placements.iter().map(|p| areas[p.item]).sum();
-        let better = manual
-            .as_ref()
-            .is_none_or(|(_, best)| area.total_cmp(best) == std::cmp::Ordering::Greater);
+        let better = manual.as_ref().is_none_or(|(_, b)| {
+            use std::cmp::Ordering::{Equal, Greater, Less};
+            match score.0.total_cmp(&b.0) {
+                Greater => true,
+                Less => false,
+                Equal => match score.1.total_cmp(&b.1) {
+                    Less => true,
+                    Greater => false,
+                    Equal => score.2.total_cmp(&b.2) == Less,
+                },
+            }
+        });
         if better {
-            manual = Some((sol, area));
+            manual = Some((sol, score));
         }
     }
 
