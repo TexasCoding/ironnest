@@ -43,7 +43,10 @@ pub fn separate(
     prng: &mut Prng,
     cfg: SepConfig,
 ) -> bool {
-    let mut best_layout = layout.save();
+    // Pose-only snapshots: the container never changes during separate, and `Layout::restore`
+    // never reloads it — skipping the container clone is byte-identical and much cheaper under Max
+    // densify (docs/04 0c).
+    let mut best_layout = layout.save_poses();
     let mut best_tracker = tracker.save();
     let mut min_loss = tracker.total_loss();
 
@@ -61,7 +64,7 @@ pub fn separate(
             let loss = tracker.total_loss();
 
             if loss == 0.0 {
-                best_layout = layout.save();
+                best_layout = layout.save_poses();
                 best_tracker = tracker.save();
                 min_loss = 0.0;
                 break 'outer;
@@ -69,7 +72,7 @@ pub fn separate(
                 if loss < min_loss * SUBSTANTIAL_IMPROVEMENT {
                     n_no_improve = 0;
                 }
-                best_layout = layout.save();
+                best_layout = layout.save_poses();
                 best_tracker = tracker.save();
                 min_loss = loss;
             } else {
@@ -86,12 +89,12 @@ pub fn separate(
         }
 
         // Roll back to the incumbent, but keep the (evolved) GLS weights.
-        layout.restore(&best_layout);
+        layout.restore_poses(&best_layout);
         tracker.restore_but_keep_weights(&best_tracker);
     }
 
     // Leave the layout at the best arrangement found.
-    layout.restore(&best_layout);
+    layout.restore_poses(&best_layout);
     tracker.restore_but_keep_weights(&best_tracker);
     min_loss == 0.0
 }

@@ -1454,7 +1454,9 @@ fn densify(
         )
     };
 
-    let mut best = layout.save();
+    // Pose-only keep-best: densify always evaluates on the real sheet (swap back before score), so
+    // the container in a full `Layout::save` would be unused on restore (docs/04 0c).
+    let mut best = layout.save_poses();
     let mut best_ppt = placed_per_type.to_vec();
     // Keep-best: same remnant-first order as multi-start ([`NestScore`]) — max placed area, then
     // minimize the packing's high-side edge so the free strip at the sheet end is as large as
@@ -1512,7 +1514,7 @@ fn densify(
             }
             let score = NestScore::from_layout(layout, &densify_areas);
             if score.better_than(best_score) {
-                best = layout.save();
+                best = layout.save_poses();
                 best_ppt.copy_from_slice(placed_per_type);
                 best_score = score;
                 plateau = 0;
@@ -1521,7 +1523,7 @@ fn densify(
                 if plateau >= DENSIFY_PLATEAU {
                     // Keep-best has stalled; further shrinks thrash the separator without improving
                     // the remnant metric. Restore the incumbent and stop.
-                    layout.restore(&best);
+                    layout.restore_poses(&best);
                     placed_per_type.copy_from_slice(&best_ppt);
                     break;
                 }
@@ -1529,12 +1531,12 @@ fn densify(
             // keep shrinking for more pressure (while plateau < limit)
         } else {
             // This shrink was too aggressive to separate cleanly — revert and stop.
-            layout.restore(&best);
+            layout.restore_poses(&best);
             placed_per_type.copy_from_slice(&best_ppt);
             break;
         }
     }
-    layout.restore(&best);
+    layout.restore_poses(&best);
     placed_per_type.copy_from_slice(&best_ppt);
 }
 

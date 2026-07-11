@@ -394,7 +394,12 @@ starts can wall-clock-overlap further on multi-core.
 
 Max w3 K=8 after densify-once + lighter sep: **~1346 ms**, remnant 56.8 %.
 
-**Still open:** 0c incremental snapshots; leftover-sep composition under Max for over-sub packs; NFP construction micros.
+**0c partial (same day):** `Layout::save_poses` / `restore_poses` — skip cloning the container on
+every sep/densify/try_insert snapshot (`restore` never reloaded it). Byte-identical (goldens hold);
+wall-clock on densify-bound packs is **within noise** (dominant cost is CDE hazard clone + sample
+work, not the container). Full undo-log still open if clone of dynamic hazards ever shows up hot.
+
+**Still open:** full 0c undo-log; leftover-sep composition under Max for over-sub packs; NFP construction micros.
 
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 

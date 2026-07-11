@@ -156,7 +156,8 @@ fn try_insert(
     seed_samples: usize,
     sep_cfg: SepConfig,
 ) -> bool {
-    let snapshot = layout.save();
+    // Pose-only: try_insert never swaps the container (docs/04 0c).
+    let snapshot = layout.save_poses();
 
     let Some(seed_dt) = search::lowest_overlap_pose(layout, item, prng, seed_samples) else {
         return false; // the item does not fit the container in any orientation at all
@@ -173,7 +174,7 @@ fn try_insert(
     if feasible && layout.is_feasible() {
         true
     } else {
-        layout.restore(&snapshot);
+        layout.restore_poses(&snapshot);
         false
     }
 }

@@ -59,10 +59,26 @@ impl Layout {
     }
 
     /// Saves the current state of the layout to be potentially restored to later.
+    ///
+    /// Prefer [`save_poses`] when the container is known not to change between save and restore
+    /// (separator / densify / leftover insert) — full `save` clones the container even though
+    /// [`restore`] never reloads it.
     #[must_use]
     pub fn save(&self) -> LayoutSnapshot {
         LayoutSnapshot {
             container: self.container.clone(),
+            placed_items: self.placed_items.clone(),
+            cde_snapshot: self.cde.save(),
+        }
+    }
+
+    /// Saves only the movable state (placed items + dynamic CDE hazards). Use when the container
+    /// is fixed for the lifetime of the snapshot (GLS separator, densify keep-best, leftover
+    /// insert). Byte-identical restore to [`save`]+[`restore`] for that use — container is never
+    /// written by [`restore`] / [`restore_poses`].
+    #[must_use]
+    pub fn save_poses(&self) -> PoseSnapshot {
+        PoseSnapshot {
             placed_items: self.placed_items.clone(),
             cde_snapshot: self.cde.save(),
         }
@@ -77,6 +93,14 @@ impl Layout {
 
         debug_assert!(assertions::layout_qt_matches_fresh_qt(self));
         debug_assert!(assertions::snapshot_matches_layout(self, layout_snapshot));
+    }
+
+    /// Restores movable state from a [`PoseSnapshot`] (container must already match).
+    pub fn restore_poses(&mut self, snapshot: &PoseSnapshot) {
+        self.placed_items.clone_from(&snapshot.placed_items);
+        self.cde.restore(&snapshot.cde_snapshot);
+
+        debug_assert!(assertions::layout_qt_matches_fresh_qt(self));
     }
 
     /// Places an item in the layout at a specific position by applying a transformation.
@@ -159,6 +183,16 @@ pub struct LayoutSnapshot {
     /// A copy of the placed items in the layout
     pub placed_items: SlotMap<PItemKey, PlacedItem>,
     /// Snapshot of the collision detection engine
+    pub cde_snapshot: CDESnapshot,
+}
+
+/// Movable layout state only (placed items + dynamic CDE hazards). Cheaper than
+/// [`LayoutSnapshot`] because it skips cloning the container — which [`Layout::restore`] never
+/// reloads anyway. Use with [`Layout::save_poses`] / [`Layout::restore_poses`] on the sep/densify
+/// path (docs/04 0c).
+#[derive(Clone, Debug)]
+pub struct PoseSnapshot {
+    pub placed_items: SlotMap<PItemKey, PlacedItem>,
     pub cde_snapshot: CDESnapshot,
 }
 
