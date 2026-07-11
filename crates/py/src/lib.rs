@@ -536,15 +536,27 @@ impl PyPreparedParts {
 #[pyo3(signature = (items, rotations, min_sep, strategy="nfp"))]
 #[allow(clippy::needless_pass_by_value)]
 fn prepare(
+    py: Python<'_>,
     items: Vec<Vec<[f64; 2]>>,
     rotations: Bound<'_, PyAny>,
     min_sep: f64,
     strategy: &str,
 ) -> PyResult<PyPreparedParts> {
     let n_items = items.len();
+    // Resolve `rotations` (uniform or per-item) and `strategy` while the GIL is held — both touch
+    // Python objects, so they must run before the release (see the note in `nest`).
     let rotations = parse_rotations(&rotations, n_items)?;
     let strategy = parse_strategy(strategy)?;
-    let inner = core_prepare(&items, &rotations, min_sep, strategy)
+    // Release the GIL for the (synchronous, single-threaded, O((P·R)²)-for-NFP) part-library build —
+    // same rationale and safety as `nest`. Without this a worker-thread `prepare` freezes the whole
+    // interpreter for the entire build (measured ~4.3 s on a dense NFP job), stalling the caller's
+    // asyncio event loop the same way a GIL-holding solve did. `core_prepare` is pure Rust over owned
+    // (`items`) / already-parsed (`rotations`) / `Copy` inputs and touches no Python object, so the
+    // closure is `Ungil`; releasing the GIL alters only scheduling, never the computation, so the
+    // produced `PreparedParts` and every downstream layout stay byte-identical. Error mapping runs
+    // after the GIL is re-acquired (the closure must not touch Python).
+    let inner = py
+        .detach(|| core_prepare(&items, &rotations, min_sep, strategy))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyPreparedParts {
         inner,

@@ -308,3 +308,86 @@ def test_nest_releases_the_gil():
         f"{n} concurrent solves took {concurrent * 1e3:.0f} ms vs {single * 1e3:.0f} ms for one "
         f"(ratio {ratio:.2f}×; fully serial would be ~{n}×) — the GIL appears not to be released"
     )
+
+
+# --- prepare() must release the GIL too (heartbeat probe) ---------------------------------------
+#
+# `prepare` runs the container-independent, single-threaded O((P·R)²) NFP part-library build. Before
+# 0.6.1 it held the GIL for the ENTIRE build (measured ~4.3 s on a dense NFP job), so a worker-thread
+# `prepare` froze the whole interpreter — the same event-loop stall ("not connected") that a
+# GIL-holding solve caused. We probe the release directly and cheaply with a heartbeat thread: a
+# daemon that ticks every ~1 ms and records the longest gap between ticks. While another thread holds
+# the GIL inside a long C call, this thread cannot run its Python bytecode at all, so the gap balloons
+# to the full duration of that call; once the GIL is released the heartbeat keeps ticking and the max
+# gap stays a few ms. This needs no ≥2-core parallelism (native OS threads are preemptively scheduled
+# even on one core), so — unlike the ratio probe above — it is not core-count gated.
+
+
+class _Heartbeat(threading.Thread):
+    """Ticks every ``tick`` seconds on its own thread, recording the longest gap between ticks. A gap
+    ≈ the duration of any C call that holds the GIL for that whole span (this thread is frozen out of
+    the interpreter until the GIL is released)."""
+
+    def __init__(self, tick=0.001):
+        super().__init__(daemon=True)
+        self._tick = tick
+        self._stop = threading.Event()
+        self.max_gap = 0.0
+
+    def run(self):
+        last = time.perf_counter()
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            gap = now - last
+            if gap > self.max_gap:
+                self.max_gap = gap
+            last = now
+            time.sleep(self._tick)
+
+    def stop(self):
+        self._stop.set()
+        self.join()
+
+
+def _max_gil_gap(fn):
+    """Run ``fn()`` under a heartbeat; return ``(result, duration_s, max_gap_s)``."""
+    hb = _Heartbeat()
+    hb.start()
+    time.sleep(0.02)  # let the heartbeat settle so the baseline gap reflects an idle interpreter
+    t0 = time.perf_counter()
+    result = fn()
+    dur = time.perf_counter() - t0
+    hb.stop()
+    return result, dur, hb.max_gap
+
+
+# A deliberately heavy NFP prepare job: two high-vertex "discs" + an L-bracket, swept over 24 poses.
+# The O((P·R)²) pairwise NFP table over 3 part types × 24 orientations is seconds of pure-Rust build —
+# heavy enough that a GIL-holding prepare WOULD produce a multi-second heartbeat stall, giving the
+# probe teeth (a build too fast to exceed the 200 ms bound would make the assertion vacuous).
+_POSES_24 = [i * 15.0 for i in range(24)]  # 0, 15, …, 345
+_L_BRACKET = [(0.0, 0.0), (30.0, 0.0), (30.0, 10.0), (10.0, 10.0), (10.0, 30.0), (0.0, 30.0)]
+_PREPARE_ITEMS = [_circle(60, 12.0), _circle(60, 9.0), _L_BRACKET]
+_PREPARE_MIN_SEP = 0.375
+
+
+def test_prepare_releases_the_gil():
+    prepared, dur, max_gap = _max_gil_gap(
+        lambda: ironnest.prepare(_PREPARE_ITEMS, _POSES_24, _PREPARE_MIN_SEP, "nfp")
+    )
+    # Self-calibration: the build must be substantial, or a GIL-holding prepare could finish under the
+    # 200 ms bound and the probe would catch nothing. (A GIL-holding build of this job ran ~seconds.)
+    assert dur > 0.3, (
+        f"prepare finished in {dur * 1e3:.0f} ms — too fast to exercise the GIL release; resize the job"
+    )
+    assert max_gap < 0.2, (
+        f"the heartbeat stalled {max_gap * 1e3:.0f} ms during a {dur * 1e3:.0f} ms prepare — the GIL "
+        f"appears held for the whole build (before 0.6.1 the stall was the full ~{dur * 1e3:.0f} ms)"
+    )
+    # The handle must be usable and its container-nest must ALSO keep the GIL released.
+    _, _, nest_gap = _max_gil_gap(
+        lambda: prepared.nest([3, 3, 3], _rect(120.0, 120.0), [], 7, 2000)
+    )
+    assert nest_gap < 0.2, (
+        f"PreparedParts.nest stalled the heartbeat {nest_gap * 1e3:.0f} ms — it should release the GIL"
+    )
