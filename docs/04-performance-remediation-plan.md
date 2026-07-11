@@ -384,8 +384,17 @@ Previously Max K=8 densified every start (~8× densify wall). Densify-once makes
 Full multi-start (~same densify once). Wheel already builds with `--features parallel` so explore
 starts can wall-clock-overlap further on multi-core.
 
-**Still open (ranked for this production path):** densify-loop early-stop / step cap; 0c incremental
-snapshots; leftover-sep composition under Max for over-sub packs; NFP construction micros.
+**Follow-up densify speed (same day, still on Max path):**
+
+| lever | result |
+|---|---|
+| NestScore plateau early-stop (`DENSIFY_PLATEAU=5`) | No wall-clock win when score keeps improving until the last feasible step |
+| Align `DENSIFY_SEP` with `SEP_CONFIG` (was 200×6, now 150×4) | **~2× densify wall** (Max w3 K=1: 2570 → **1306 ms**), remnant **held** 56.8 % / max_x 103.6; goldens unchanged |
+| 2 % shrink steps (`0.98`) | ~20 % faster but +0.2 max_x — **not shipped** |
+
+Max w3 K=8 after densify-once + lighter sep: **~1346 ms**, remnant 56.8 %.
+
+**Still open:** 0c incremental snapshots; leftover-sep composition under Max for over-sub packs; NFP construction micros.
 
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 

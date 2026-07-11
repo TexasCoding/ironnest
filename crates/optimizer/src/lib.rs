@@ -1380,13 +1380,21 @@ fn nest_core_imported(
 }
 
 /// Densification steps: how many times the used span is shrunk (compounding [`DENSIFY_SHRINK`]). The
-/// loop stops early the first shrink the layout can no longer be separated to zero overlap, so this is
-/// an upper bound. Fixed integer — never a wall clock. Many small steps let the local GLS separator
-/// compact *incrementally* — each a nudge it can resolve — rather than one jump it gets stuck on.
+/// loop also stops on the first infeasible shrink and on a `NestScore` plateau ([`DENSIFY_PLATEAU`]),
+/// so this is an upper bound. Fixed integer — never a wall clock. Many small steps let the local GLS
+/// separator compact *incrementally* — each a nudge it can resolve — rather than one jump it gets
+/// stuck on.
 const DENSIFY_STEPS: u32 = 60;
 /// Per-step shrink of the used span along the compaction axis (1 % steps). Gentle by design: the
-/// separator is a *local* search, so it can only follow a slowly-tightening boundary.
+/// separator is a *local* search, so it can only follow a slowly-tightening boundary. (2 % was
+/// measured ~20 % faster densify but +0.2 `max_x` on the remnant corpus — keep 1 %.)
 const DENSIFY_SHRINK: Scalar = 0.99;
+/// Stop densify after this many consecutive *successful* shrinks that do not beat the `NestScore`
+/// incumbent. Later steps still run a full `separate_layout` even when the keep-best already plateaus,
+/// which dominated wall-clock on the production Max path (docs/04 §4e). Placement-changing only if a
+/// later post-plateau step would have improved the score (rare on measured corpora); the incumbent
+/// best is always restored.
+const DENSIFY_PLATEAU: u32 = 5;
 
 /// Densification / compaction (`SeparationEffort::Max`, docs/04 Tier D). Repeatedly shrink the sheet
 /// toward its bottom-left corner and re-separate the WHOLE layout — the GLS separator moves every
@@ -1473,6 +1481,7 @@ fn densify(
     let demand_open = |ppt: &[usize]| order.iter().any(|&id| ppt[id] < qty[id]);
 
     let mut mult: Scalar = 1.0;
+    let mut plateau: u32 = 0;
     for _ in 0..DENSIFY_STEPS {
         mult *= DENSIFY_SHRINK;
         let factor = base * mult;
@@ -1506,8 +1515,18 @@ fn densify(
                 best = layout.save();
                 best_ppt.copy_from_slice(placed_per_type);
                 best_score = score;
+                plateau = 0;
+            } else {
+                plateau += 1;
+                if plateau >= DENSIFY_PLATEAU {
+                    // Keep-best has stalled; further shrinks thrash the separator without improving
+                    // the remnant metric. Restore the incumbent and stop.
+                    layout.restore(&best);
+                    placed_per_type.copy_from_slice(&best_ppt);
+                    break;
+                }
             }
-            // keep shrinking for more pressure
+            // keep shrinking for more pressure (while plateau < limit)
         } else {
             // This shrink was too aggressive to separate cleanly — revert and stop.
             layout.restore(&best);

@@ -133,19 +133,14 @@ pub fn run_separation(
 /// the container: the shrink makes some placed parts overlap the smaller boundary / each other, and
 /// this pulls the whole arrangement inward to a tighter feasible packing.
 pub fn separate_layout(layout: &mut Layout, entities: &[Option<Item>], prng: &mut Prng) -> bool {
-    // A moderately stronger budget than the leftover-insertion `SEP_CONFIG`: compaction re-packs the
-    // whole layout against a tightening boundary, which benefits from more strikes (each rolls back to
-    // the incumbent but keeps the evolved GLS weights — the pressure that lets a wedged part jump).
-    // Opt-in (`Max`) so the extra cost is chosen. All integers — never a wall clock.
-    const DENSIFY_SEP: SepConfig = SepConfig {
-        sample: SampleConfig {
-            n_container_samples: 80,
-            n_focussed_samples: 40,
-            n_coord_descents: 3,
-        },
-        iter_no_imprv_limit: 200,
-        strike_limit: 6,
-    };
+    // Densify re-packs the whole layout against a tightening boundary. Previously this used a
+    // heavier budget than leftover-insertion (`200×6` vs `SEP_CONFIG`'s `150×4`); measured on the
+    // production Max path (docs/04 §4e), the extra strikes did not buy remnant once NestScore
+    // keep-best + gentle 1% shrinks were in place — they only multiplied wall-clock. Match
+    // [`SEP_CONFIG`] (same samples/descents/strikes as Full leftover sep). All integers — never a
+    // wall clock. Placement-changing vs the old densify budget (re-bless `nfp-max-densify` if it
+    // drifts); K=1 Full/Fast goldens untouched.
+    const DENSIFY_SEP: SepConfig = SEP_CONFIG;
     let mut tracker = CollisionTracker::new(layout);
     separator::separate(layout, entities, &mut tracker, prng, DENSIFY_SEP)
 }
