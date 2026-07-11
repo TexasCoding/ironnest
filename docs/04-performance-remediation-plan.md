@@ -397,8 +397,12 @@ starts can wall-clock-overlap further on multi-core.
 
 Max w3 K=8 after densify-once + Fast densify sep: **~190 ms**, remnant 56.8 % (vs ~20 s densify-every-start baseline at session start).
 
-**Still open:** full 0c undo-log of CDE hazards; leftover-sep composition under Max for over-sub packs;
-rotation B&B on NFP place; re-seed densify for remnant quality.
+**Max leftover = Fast (same day):** Max’s pre-densify leftover insertion now uses Fast budgets +
+area-skip (not Full). Over-sub packs no longer pay the ~97 s Full leftover tax under Max; densify
+still runs after. All-fit remnant corpus held; goldens held. Multi-start Max explores at Fast too.
+
+**Still open:** full 0c undo-log of CDE hazards; rotation B&B on NFP place; re-seed densify for
+remnant quality.
 
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 

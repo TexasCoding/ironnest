@@ -579,12 +579,11 @@ pub enum SeparationEffort {
     /// close inter-part gaps; freed space is then re-filled. Highest density, highest cost. Strictly
     /// placement-changing (it *rearranges* a feasible layout); opt-in.
     ///
-    /// **Multi-start policy (densify-once):** with `restarts > 1`, all K starts explore at Full cost
-    /// (construction + leftover sep + post-sep NFP refill, **no densify**); `NestScore` keep-best
-    /// picks the winner; **only that start** is re-run with densify. This preserves multi-start basin
-    /// diversity for admission/remnant ranking while avoiding K independent densify loops (the
-    /// dominant wall-clock cost under production settings `nfp + restarts=8 + max + column_weight=3`).
-    /// `restarts == 1` densifies that single start (unchanged vs densify-every-start).
+    /// **Multi-start policy (densify-once):** with `restarts > 1`, all K starts explore at Fast
+    /// leftover cost (construction + Fast leftover sep + post-sep NFP refill, **no densify**);
+    /// `NestScore` keep-best picks the winner; **only that start** is re-run with densify. Avoids
+    /// K independent densify loops and the Full leftover tax under Max (docs/04 §4e).
+    /// `restarts == 1` densifies that single start after a Fast leftover pass.
     Max,
 }
 
@@ -1286,6 +1285,14 @@ fn nest_core_imported(
     // Separation search (Phase 2b): for any still-unplaced part, allow overlap then shove neighbours
     // apart (sparrow GLS) to discover interlocking arrangements greedy construction cannot reach. A
     // no-op when everything already placed, so the dense rectangular cases pay nothing.
+    //
+    // Max uses the **Fast leftover budget** here (area-skip + reduced sep), then densifies below.
+    // Full leftover under Max was the 97 s over-sub tax with almost no densify benefit — densify
+    // only rearranges already-placed parts (docs/04 §4e). Placement-changing vs old Max leftover.
+    let leftover_effort = match effort {
+        SeparationEffort::Max => SeparationEffort::Fast,
+        other => other,
+    };
     sep::run_separation(
         &mut layout,
         entities,
@@ -1293,7 +1300,7 @@ fn nest_core_imported(
         qty,
         &mut prng,
         &mut placed_per_type,
-        effort,
+        leftover_effort,
     );
 
     // Post-separation NFP refill (docs/03 §13 Q5 — the GO density lever): separation can open
@@ -1692,14 +1699,16 @@ fn keep_best_start_index(runs: &[(NestSolution, NestScore)]) -> usize {
 /// Multi-start reduction with **Max densify-once** (production path: `nfp + restarts=8 + max`).
 ///
 /// When `effort == Max` and `starts > 1`:
-/// 1. Explore all K starts at [`SeparationEffort::Full`] (construction + leftover sep + post-sep NFP
-///    refill — **no densify**).
+/// 1. Explore all K starts at [`SeparationEffort::Fast`] leftover cost (construction + Fast leftover
+///    sep + post-sep NFP refill — **no densify**). Fast avoids the Full leftover thrash on
+///    over-subscribed packs while still ranking starts by remnant-first [`NestScore`].
 /// 2. Keep best by remnant-first [`NestScore`].
-/// 3. Re-run **only** the winning start with Max densify.
+/// 3. Re-run **only** the winning start with Max densify (Fast leftover + densify).
 ///
-/// This cuts densify from K× to 1× while keeping multi-start diversity for admission/ranking.
-/// `restarts == 1` and non-Max efforts keep the previous reduce-everything path (byte-identical for
-/// Full/Fast and for Max at K=1, including the `nfp-max-densify` golden).
+/// This cuts densify from K× to 1× and Full leftover from K× to ~0 while keeping multi-start
+/// diversity. `restarts == 1` and non-Max efforts keep the previous reduce-everything path
+/// (byte-identical for Full/Fast; Max K=1 is placement-changing vs pre-Fast-leftover Max only when
+/// leftover actually runs).
 #[allow(clippy::too_many_arguments)]
 fn reduce_starts(
     problem: &Problem,
@@ -1723,7 +1732,7 @@ fn reduce_starts(
             areas,
             strategy,
             nfp_cache,
-            SeparationEffort::Full,
+            SeparationEffort::Fast,
             column_weight,
         );
         let best_k = keep_best_start_index(&runs);
