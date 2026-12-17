@@ -2,23 +2,127 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "allow": [
-      "Bash(cargo build:*)",
-      "Bash(cargo check:*)",
-      "Bash(cargo test:*)",
-      "Bash(cargo nextest:*)",
-      "Bash(cargo clippy:*)",
-      "Bash(cargo fmt:*)",
-      "Bash(cargo bench:*)",
-      "Bash(cargo doc:*)",
-      "Bash(cargo tree:*)",
-      "Bash(cargo metadata:*)",
-      "Bash(cargo deny:*)",
-      "Bash(cargo insta:*)",
-      "Bash(cargo expand:*)",
-      "Bash(rustc:*)",
-      "Bash(rustup:*)",
-      "Bash(rust-analyzer:*)",
-      "Bash(maturin:*)"
+      "Bash(cargo build *)",
+      "Bash(rtk cargo build *)",
+      "Bash(cargo check *)",
+      "Bash(rtk cargo check *)",
+      "Bash(cargo test *)",
+      "Bash(rtk cargo test *)",
+      "Bash(cargo nextest *)",
+      "Bash(rtk cargo nextest *)",
+      "Bash(cargo clippy *)",
+      "Bash(rtk cargo clippy *)",
+      "Bash(cargo fmt *)",
+      "Bash(rtk cargo fmt *)",
+      "Bash(cargo bench *)",
+      "Bash(rtk cargo bench *)",
+      "Bash(cargo doc *)",
+      "Bash(rtk cargo doc *)",
+      "Bash(cargo tree *)",
+      "Bash(rtk cargo tree *)",
+      "Bash(cargo metadata *)",
+      "Bash(rtk cargo metadata *)",
+      "Bash(cargo deny *)",
+      "Bash(rtk cargo deny *)",
+      "Bash(cargo insta test *)",
+      "Bash(rtk cargo insta test *)",
+      "Bash(cargo expand *)",
+      "Bash(rtk cargo expand *)",
+      "Bash(cargo run *)",
+      "Bash(rtk cargo run *)",
+      "Bash(cargo cyclonedx *)",
+      "Bash(rtk cargo cyclonedx *)",
+      "Bash(rtk proxy cargo clippy *)",
+      "Bash(rtk proxy cargo test *)",
+      "Bash(rtk proxy cargo build *)",
+      "Bash(rtk proxy cargo check *)",
+      "Bash(rtk proxy cargo fmt *)",
+      "Bash(rtk proxy cargo deny *)",
+      "Bash(git status *)",
+      "Bash(rtk git status *)",
+      "Bash(git diff *)",
+      "Bash(rtk git diff *)",
+      "Bash(git log *)",
+      "Bash(rtk git log *)",
+      "Bash(git show *)",
+      "Bash(rtk git show *)",
+      "Bash(git rev-parse *)",
+      "Bash(rtk git rev-parse *)",
+      "Bash(git ls-files *)",
+      "Bash(rtk git ls-files *)",
+      "Bash(git check-ignore *)",
+      "Bash(rtk git check-ignore *)",
+      "Bash(git tag -l *)",
+      "Bash(rtk git tag -l *)",
+      "Bash(git tag --list *)",
+      "Bash(rtk git tag --list *)",
+      "Bash(git merge-base *)",
+      "Bash(rtk git merge-base *)",
+      "Bash(git cat-file *)",
+      "Bash(rtk git cat-file *)",
+      "Bash(gh pr view *)",
+      "Bash(rtk gh pr view *)",
+      "Bash(gh pr checks *)",
+      "Bash(rtk gh pr checks *)",
+      "Bash(gh pr list *)",
+      "Bash(rtk gh pr list *)",
+      "Bash(gh run list *)",
+      "Bash(rtk gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(rtk gh run view *)",
+      "Bash(rg *)",
+      "Bash(rtk rg *)",
+      "Bash(rtk grep *)",
+      "Bash(python3 tools/ralph_gate.py fingerprint *)",
+      "Bash(python3 tools/ralph_gate.py fingerprint)",
+      "Bash(python3 tools/ralph_gate.py status *)",
+      "Bash(python3 tools/ralph_gate.py status)",
+      "Bash(python3 tools/ralph_gate.py check *)",
+      "Bash(python3 tools/ralph_gate.py check)",
+      "Bash(python3 tools/ralph_gate.py parse-issues *)",
+      "Bash(python3 tools/ralph_gate.py parse-issues)",
+      "Bash(python3 tools/ralph_gate.py parse-tests *)",
+      "Bash(python3 tools/ralph_gate.py parse-tests)",
+      "Bash(python3 tools/ralph_gate.py ensure-state *)",
+      "Bash(python3 tools/ralph_gate.py ensure-state)",
+      "Bash(python3 tools/ralph_gate.py has-changes *)",
+      "Bash(python3 tools/ralph_gate.py has-changes)",
+      "Bash(python3 tools/ralph_gate.py is-gated *)",
+      "Bash(python3 tools/ralph_gate.py is-gated)",
+      "Bash(python3 tools/ralph_gate.py stamp *)",
+      "Bash(python3 tools/ralph_gate.py stamp)",
+      "Bash(python3 tools/ralph_gate.py codex-review *)",
+      "Bash(python3 tools/ralph_gate.py codex-review)",
+      "Bash(python3 -m pytest tools/tests *)",
+      "Bash(python3 -m pytest tools/tests)",
+      "Bash(rtk python3 -m pytest tools/tests *)",
+      "Bash(rtk pytest tools/tests *)",
+      "Bash(git status)",
+      "Bash(rtk git status)",
+      "Bash(git diff)",
+      "Bash(rtk git diff)",
+      "Bash(git log)",
+      "Bash(rtk git log)",
+      "Bash(git tag -l)",
+      "Bash(rtk git tag -l)",
+      "Bash(git tag --list)",
+      "Bash(rtk git tag --list)",
+      "Bash(rtk proxy cargo run *)",
+      "Bash(rtk proxy cargo tree *)",
+      "Bash(rtk proxy git status *)",
+      "Bash(rtk proxy git diff *)",
+      "Bash(uv venv -p 3.13 *)",
+      "Bash(uvx maturin develop *)",
+      "Bash(uvx maturin build *)",
+      "Bash(rustc *)",
+      "Bash(rustup *)",
+      "Bash(rust-analyzer *)"
+    ],
+    "ask": [
+      "Bash(cargo insta accept*)",
+      "Bash(rtk cargo insta accept*)",
+      "Bash(cargo insta review*)",
+      "Bash(rtk cargo insta review*)"
     ],
     "deny": [
       "Bash(rm -rf /:*)",
@@ -28,21 +132,38 @@
     ]
   },
   "env": {
-    "CARGO_TERM_COLOR": "always",
+    "CARGO_TERM_COLOR": "never",
     "RUST_BACKTRACE": "1"
   },
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true
   },
   "hooks": {
-    "PostToolUse": [
+    "PreToolUse": [
       {
-        "matcher": "Edit|Write",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ] && cargo fmt --quiet 2>/dev/null; true",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/ralph_gate_guard.py\"; [ -f \"$f\" ] && exec python3 \"$f\"; p=\"$(cat)\"; case \"$p\" in *'\"tool_name\": \"Bash\"'*|*'\"tool_name\":\"Bash\"'*) printf '%s' \"$p\" | grep -Eq 'git[^\"]*commit|gh[^\"]*pr[^\"]*create|gh[^\"]*api[^\"]*pulls' && { echo 'RALPH GATE: .claude/hooks/ralph_gate_guard.py is missing; denying a commit/PR-looking command (fail-closed). Restore the file with Write/Edit (still allowed).' >&2; exit 2; } ;; esac; exit 0",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/rust_fmt.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\"",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/placement_path_reminder.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\"",
+            "timeout": 15
           }
         ]
       }
@@ -52,8 +173,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" || exit 0; command -v cargo >/dev/null 2>&1 || exit 0; [ -f Cargo.toml ] || exit 0; cargo clippy --all-targets -- -D warnings",
-            "timeout": 180
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/clippy_stop.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\"",
+            "timeout": 300
+          },
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/ralph_gate_stop.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\"",
+            "timeout": 30
           }
         ]
       }

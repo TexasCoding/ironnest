@@ -25,3 +25,9 @@ build/
 *.swp
 .idea/
 .vscode/
+
+# Claude Code / Ralph review gate
+# per-user permission overrides — never commit
+.claude/settings.local.json
+# gate runtime state (stamp.json, bypass.log, reports) — local only
+.ralph/state/

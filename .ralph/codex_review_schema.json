@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "issues", "required_tests"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "2–4 sentence overall assessment"
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "description", "suggestion"],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["bug", "suggestion", "nit"]
+          },
+          "file": {
+            "type": ["string", "null"],
+            "description": "Repo-relative path when known"
+          },
+          "line": {
+            "type": ["integer", "null"],
+            "minimum": 1
+          },
+          "description": { "type": "string" },
+          "suggestion": { "type": "string" }
+        }
+      }
+    },
+    "required_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "why"],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Exact shell command to run for backpressure"
+          },
+          "why": {
+            "type": "string",
+            "description": "What risk or acceptance criterion this verifies"
+          }
+        }
+      }
+    }
+  }
+}

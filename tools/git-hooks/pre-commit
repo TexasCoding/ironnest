@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Ralph gate — git pre-commit (installed by: python3 tools/ralph_gate.py install-git-hooks)
+# Blocks a commit when the review/fix stamp is missing or stale, or when the INDEX
+# (what git commits) is not the reviewed snapshot. Docs: docs/05-ralph-review-gate.md
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "${ROOT}" ]]; then
+  exit 0
+fi
+
+# Mirror tools/ralph_gate.py::gate_mode() / _normalize_bypass() (one policy family).
+mode="$(printf '%s' "${RALPH_GATE_MODE:-hard}" | tr '[:upper:]' '[:lower:]')"
+case "${mode}" in
+  off|0|false|no) exit 0 ;;
+esac
+
+# The gate is stdlib-only: system python3, no venv.
+PY="python3"
+if ! command -v "${PY}" >/dev/null 2>&1; then
+  echo "ralph pre-commit: python3 not found on PATH — cannot verify the review stamp." >&2
+  if [[ "${mode}" == "soft" ]]; then
+    exit 0
+  fi
+  exit 1
+fi
+
+# Same line the PreToolUse guard appends. A logging failure never turns a bypass into a block.
+_log_precommit_bypass() {
+  ROOT="${ROOT}" RALPH_GATE_BYPASS="${RALPH_GATE_BYPASS-}" "${PY}" -c '
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.environ["ROOT"])
+from tools.ralph_gate import _normalize_bypass, log_bypass
+
+reason = _normalize_bypass(os.environ.get("RALPH_GATE_BYPASS"))
+if reason:
+    log_bypass(Path(os.environ["ROOT"]), reason, "git commit (pre-commit)")
+' || true
+}
+
+# Same rule as tools/ralph_gate.py::_normalize_bypass: trim whitespace, compare
+# case-insensitively (blank / 0 / false / no = no bypass).
+bypass="$(printf '%s' "${RALPH_GATE_BYPASS:-}" | tr '[:upper:]' '[:lower:]' \
+  | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+case "${bypass}" in
+  ""|0|false|no) ;;
+  1|true|yes)
+    echo "ralph pre-commit: BYPASS (unspecified)" >&2
+    _log_precommit_bypass
+    exit 0
+    ;;
+  *)
+    echo "ralph pre-commit: BYPASS (${RALPH_GATE_BYPASS})" >&2
+    _log_precommit_bypass
+    exit 0
+    ;;
+esac
+
+# --root is a top-level argparse option (before the subcommand).
+# --index: the commit takes the INDEX, so it must be the reviewed snapshot too.
+if ! "${PY}" "${ROOT}/tools/ralph_gate.py" --root "${ROOT}" check --index; then
+  echo "" >&2
+  echo "Ralph gate CLOSED — commit blocked." >&2
+  echo "  Run:  /ralph-gate   (or: python3 tools/ralph_gate.py status)" >&2
+  echo "  Docs: docs/05-ralph-review-gate.md" >&2
+  if [[ "${mode}" == "soft" ]]; then
+    echo "  RALPH_GATE_MODE=soft — allowing commit with warning only." >&2
+    exit 0
+  fi
+  exit 1
+fi
+
+exit 0
