@@ -121,6 +121,7 @@ never for the placement path, the golden or a determinism check).
     placement path; a non-constant solution `time_stamp`; a float reduction whose order
     depends on scheduling;
   - **threads inside a single placement search** (the only sanctioned threading is
+    the NFP pair table `nfp::build_pairs`, pure integer jobs with a keyed merge, and
     `nest_multistart`'s `parallel` feature: independent starts, fixed-k join order,
     `total_cmp` argmax after all joins);
   - the golden / a snapshot moved without a stated owner decision, or a test that would

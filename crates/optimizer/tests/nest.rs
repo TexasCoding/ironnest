@@ -7,8 +7,10 @@
 //! byte-identical placements).
 
 use ironnest_optimizer::{
-    Scalar, Sheet, nest, nest_multi, nest_multi_multistart, nest_multi_multistart_per_item,
-    nest_multi_per_item, nest_multistart, nest_multistart_per_item, nest_per_item,
+    NestConfig, NestError, Placement, PlacementStrategy, RunControl, Scalar, SeparationEffort,
+    Sheet, nest, nest_controlled, nest_multi, nest_multi_multistart,
+    nest_multi_multistart_per_item, nest_multi_per_item, nest_multistart, nest_multistart_per_item,
+    nest_per_item,
 };
 
 /// An axis-aligned `w × h` rectangle with its lower-left corner at the origin (CCW).
@@ -184,7 +186,7 @@ fn parallel_multistart_equals_independent_sequential_best() {
 
     // Reconstruct the engine's remnant-first best-of-K from the scored single-start hook. Each start
     // returns the exact `NestScore` tuple `(placed_area, used_x_max, used_y_max)` the engine ranks on,
-    // so this mirrors `keep_best_start` / `NestScore::better_than` EXACTLY: strictly-more placed area
+    // so this mirrors `Run::best` / `NestScore::better_than` EXACTLY: strictly-more placed area
     // wins; equal area → lower used_x_max; equal → lower used_y_max; earliest k on a full tie.
     let mut manual: Option<(ironnest_optimizer::NestSolution, (f64, f64, f64))> = None;
     for ki in 0..k {
@@ -411,7 +413,7 @@ fn separation_search_is_deterministic_and_finds_interlock() {
 
 #[test]
 fn min_separation_path_still_places() {
-    // Exercises the geo-buffer min-sep offset (the documented residual) on the placement path.
+    // Exercises the min-sep offset on the placement path.
     // Four 10×10 parts with 5.0 separation (→ ~15×15 footprint) easily fit in 100×100.
     let items = vec![rect(10.0, 10.0)];
     let sol = nest(
@@ -587,6 +589,272 @@ fn malformed_hole_reports_all_unplaced_no_panic() {
 }
 
 #[test]
+fn a_hole_across_or_beside_the_sheet_edge_does_not_empty_the_sheet() {
+    // Cutting these at the sheet's edge leaves a self-touching outline or a line.
+    let u_shape = |x0: Scalar, spine: Scalar| {
+        vec![
+            [x0, 4.0],
+            [6.0, 4.0],
+            [6.0, 6.0],
+            [spine, 6.0],
+            [spine, 12.0],
+            [6.0, 12.0],
+            [6.0, 14.0],
+            [x0, 14.0],
+        ]
+    };
+    for min_sep in [0.0, 2.0] {
+        for hole in [
+            u_shape(-5.0, -3.0),
+            u_shape(-9.0, -7.0),
+            rect_at(20.0, 5.0, 25.0, 10.0),
+            rect_at(20.0 - min_sep / 2.0, 5.0, 25.0, 10.0),
+            rect_at(19.0 + 2.0 * min_sep, 5.0, 40.0, 10.0),
+            rect_at(19.0 + 2.5 * min_sep, 5.0, 40.0, 10.0),
+            rect_at(-1e7, 19.5, 1e7, 1e7),
+            rect_at(15.0, -1e9, 1e9, 1e9),
+            rect_at(15.0, -1e300, 1e300, 1e300),
+            vec![
+                [15.0, 5.0],
+                [1e9, 5.0],
+                [1e9 + 5.0, 10.0],
+                [1e9 + 5.0, 15.0],
+                [15.0, 15.0],
+            ],
+            vec![[23.0, 10.0], [25.0, 9.0], [25.0, 11.0]],
+            vec![[20.0, 10.0], [25.0, 9.0], [25.0, 11.0]],
+            rect_at(1e9, 1e9, 1e9 + 20.0, 1e9 + 20.0),
+            rect_at(-1e300, 5.0, -1e290, 10.0),
+            u_shape(-1e8, -9e7),
+            u_shape(-1e8, -3.0),
+        ] {
+            for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+                let item = rect(4.0, 4.0);
+                let sol = nest_controlled(
+                    std::slice::from_ref(&item),
+                    &[4],
+                    &rect(20.0, 20.0),
+                    std::slice::from_ref(&hole),
+                    &[vec![0.0]],
+                    &NestConfig {
+                        min_sep,
+                        seed: 1,
+                        budget: 500,
+                        strategy,
+                        ..NestConfig::default()
+                    },
+                    &[],
+                    RunControl::default(),
+                )
+                .expect("valid job");
+                assert_eq!(sol.placements.len(), 4, "{strategy:?} {min_sep} {hole:?}");
+                for p in &sol.placements {
+                    let gap = poly_poly_dist(&apply_pose(&item, 0.0, p.x, p.y), &hole);
+                    assert!(gap >= min_sep - 1e-9, "{strategy:?} {hole:?}: gap {gap}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_outline_on_one_line_is_no_obstacle_and_no_part() {
+    let place = |items: &[Vec<[Scalar; 2]>], qty: &[usize], holes: &[Vec<[Scalar; 2]>]| {
+        nest(items, qty, &rect(100.0, 121.8), holes, 0.0, &[], 1, 100).placements
+    };
+    // Touches the sheet's top edge with three vertices: cut there, only a line is left of it.
+    let beside = vec![
+        [10.0, 121.8],
+        [30.2, 121.8],
+        [90.5, 121.8],
+        [90.5, 131.8],
+        [10.0, 131.8],
+    ];
+    assert_eq!(place(&[rect(8.0, 8.0)], &[4], &[beside]).len(), 4);
+    // A flat part is malformed: it is left out, the others are placed.
+    let flat = vec![[10.0, 121.8], [30.2, 121.8], [90.5, 121.8]];
+    let placed = place(&[flat, rect(8.0, 8.0)], &[1, 4], &[]);
+    assert_eq!(placed.len(), 4);
+    assert!(placed.iter().all(|p| p.item == 1));
+}
+
+#[test]
+fn a_hole_cut_down_to_a_sliver_does_not_empty_the_sheet() {
+    let sheet = rect(100.0, 100.0);
+    let item = rect(8.0, 8.0);
+    let place = |hole: Vec<[Scalar; 2]>, min_sep: Scalar| {
+        nest(
+            std::slice::from_ref(&item),
+            &[20],
+            &sheet,
+            &[hole],
+            min_sep,
+            &[],
+            1,
+            200,
+        )
+        .placements
+    };
+    // Flush with an edge of the sheet but for the noise of rounded coordinates, or slightly tilted.
+    for k in 1..60 {
+        let tilt = 1e-9 * 1.4f64.powi(k);
+        for (lo, hi) in [(tilt, -tilt), (-tilt, tilt), (tilt, 0.3 * tilt)] {
+            for hole in [
+                vec![[10.0, -10.0], [90.0, -10.0], [90.0, lo], [10.0, hi]],
+                vec![[-10.0, 10.0], [lo, 10.0], [hi, 90.0], [-10.0, 90.0]],
+                // Across a corner.
+                vec![[-60.0, 60.0 + lo], [-60.0, -60.0], [60.0 + hi, -60.0]],
+            ] {
+                let placed = place(hole.clone(), 0.0);
+                assert_eq!(placed.len(), 20, "{hole:?}");
+                for p in &placed {
+                    let overlap = ironnest_geo::overlap_area(
+                        &to_points(&apply_pose(&item, 0.0, p.x, p.y)),
+                        &to_points(&hole),
+                    );
+                    assert!(overlap < 1e-9, "{overlap} of {hole:?}");
+                }
+            }
+        }
+    }
+    // Out of reach, but cut to a sliver 1.5 clearances outside the sheet.
+    let outside = vec![[0.0, -10.0], [100.0, -10.0], [100.0, -1.49], [0.0, -1.51]];
+    assert_eq!(place(outside, 1.0).len(), 20);
+    // A vertex that is not a number makes the hole malformed, not smaller.
+    let broken = vec![
+        [40.0, 40.0],
+        [Scalar::NAN, 40.0],
+        [60.0, 60.0],
+        [40.0, 60.0],
+    ];
+    assert!(place(broken, 0.0).is_empty());
+}
+
+fn to_points(outline: &[[Scalar; 2]]) -> Vec<ironnest_geo::primitives::Point> {
+    outline
+        .iter()
+        .map(|p| ironnest_geo::primitives::Point(p[0], p[1]))
+        .collect()
+}
+
+#[test]
+fn a_hole_at_the_sheet_edge_keeps_its_clearance() {
+    // At min_sep 2 the outer 1 of the sheet is out of use. A hole in that strip, or across the edge,
+    // still claims its clearance further in.
+    let sheet = rect(20.0, 20.0);
+    let item = rect(2.0, 2.0);
+    for hole in [
+        rect_at(0.2, 5.0, 0.8, 10.0),
+        rect_at(5.0, 19.1, 12.0, 19.9),
+        rect_at(-3.0, 5.0, 0.5, 10.0),
+        vec![[-8.0, 3.0], [1.1, 9.0], [-8.0, 15.0]],
+        vec![[14.0, -5.0], [16.0, -5.0], [15.5, 0.9]],
+    ] {
+        for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+            let config = NestConfig {
+                min_sep: 2.0,
+                seed: 1,
+                budget: 500,
+                strategy,
+                ..NestConfig::default()
+            };
+            let run = |fixed: &[Placement]| {
+                nest_controlled(
+                    std::slice::from_ref(&item),
+                    &[36],
+                    &sheet,
+                    std::slice::from_ref(&hole),
+                    &[vec![0.0]],
+                    &config,
+                    fixed,
+                    RunControl::default(),
+                )
+            };
+            let sol = run(&[]).expect("valid job");
+            assert!(sol.placements.len() >= 12, "{}", sol.placements.len());
+            for p in &sol.placements {
+                let gap = poly_poly_dist(&apply_pose(&item, 0.0, p.x, p.y), &hole);
+                assert!(gap >= 2.0 - 1e-9, "{strategy:?} {hole:?}: gap {gap}");
+            }
+        }
+    }
+    // The same for a pin: 1.3 from the hole, and a tiny hole at the edge of a huge sheet.
+    for (side, hole, min_sep, (x, y)) in [
+        (20.0, rect_at(0.2, 5.0, 0.8, 10.0), 2.0, (2.1, 6.0)),
+        (1e4, rect_at(0.001, 5.0, 0.008, 5.01), 0.01, (0.011, 5.0)),
+        (1e6, rect_at(-1e6, 5.0, 0.002, 5.001), 0.01, (0.01, 4.0)),
+        // Cut far from its ends: the slanted edge must stay where it is.
+        (
+            20.0,
+            vec![[-1e8, -1e8], [10.0, 20.0], [10.0, -1e8]],
+            2.0,
+            (2.5, 14.5),
+        ),
+    ] {
+        let result = nest_controlled(
+            std::slice::from_ref(&item),
+            &[1],
+            &rect(side, side),
+            &[hole],
+            &[vec![0.0]],
+            &NestConfig {
+                min_sep,
+                ..NestConfig::default()
+            },
+            &[Placement {
+                item: 0,
+                x,
+                y,
+                rotation_deg: 0.0,
+            }],
+            RunControl::default(),
+        );
+        assert!(
+            matches!(result, Err(NestError::InvalidFixed { .. })),
+            "{side}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn nfp_refuses_a_hole_footprint_outside_its_integer_domain() {
+    let part = rect_at(-5e10, -5e10, 5e10, 5e10);
+    for (sheet, hole, min_sep) in [
+        // Sheet and part pass the domain gate; the hole's clearance reaches past it.
+        (
+            rect_at(-1.65e12, -1.65e12, 1.65e12, 1.65e12),
+            rect_at(1.2e12, -1e12, 2.45e12, 1e12),
+            6e11,
+        ),
+        // So far out that the conversion to the grid saturates.
+        (
+            rect_at(-8.7e12, 0.0, -6.7e12, 2e12),
+            rect_at(-8.84e12, 5e11, -8.4e12, 1e12),
+            1e11,
+        ),
+    ] {
+        let result = nest_controlled(
+            std::slice::from_ref(&part),
+            &[1],
+            &sheet,
+            &[hole],
+            &[vec![0.0]],
+            &NestConfig {
+                min_sep,
+                strategy: PlacementStrategy::Nfp,
+                ..NestConfig::default()
+            },
+            &[],
+            RunControl::default(),
+        );
+        assert!(
+            matches!(result, Err(NestError::NfpInputDomain { .. })),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn oversized_hole_clips_to_a_keepout_without_panicking() {
     // Regression (Phase 6 review blocker): a keep-out hole whose bbox encloses the quadtree root used
     // to trip the CDE constrict assertion at IMPORT time in a debug build. Clipping holes to the root
@@ -611,6 +879,41 @@ fn oversized_hole_clips_to_a_keepout_without_panicking() {
             sol.placements.is_empty(),
             "a sheet-covering keep-out leaves nothing placeable"
         );
+        assert_eq!(sol.unplaced.len(), 4);
+    }
+    // A hole too far out to be cut accurately is refused, not misplaced.
+    for min_sep in [0.0, 2.0] {
+        let far = 2f64.powi(60);
+        let sol = nest(
+            &[rect(1.0, 1.0)],
+            &[1],
+            &rect_at(10.0, 10.0, 30.0, 30.0),
+            &[vec![[-far, -far], [far, far], [far, -far]]],
+            min_sep,
+            &[],
+            1,
+            500,
+        );
+        assert!(sol.placements.is_empty());
+    }
+    // With a separation the hole's clearance counts too: (c) a hole around the sheet, (d) one inside it
+    // whose clearance covers all of the usable area.
+    for hole in [
+        rect_at(-10.0, -10.0, 70.0, 70.0),
+        rect_at(0.5, 0.5, 59.5, 59.5),
+        rect_at(1.5, 1.5, 58.5, 58.5),
+    ] {
+        let sol = nest(
+            &[rect(1.0, 1.0)],
+            &[4],
+            &rect(60.0, 60.0),
+            &[hole],
+            2.0,
+            &[],
+            1,
+            500,
+        );
+        assert!(sol.placements.is_empty());
         assert_eq!(sol.unplaced.len(), 4);
     }
     // A hole entirely OUTSIDE the sheet is clipped away (no constraint): all parts still place.
@@ -863,6 +1166,123 @@ fn poly_poly_dist(p: &[[Scalar; 2]], q: &[[Scalar; 2]]) -> Scalar {
         }
     }
     best
+}
+
+#[test]
+fn a_thin_burr_does_not_block_a_part_that_fits() {
+    // 10 x 10 part with a 0.5 high burr: at min_sep 2 it needs 12 x 12.5 of a 15 x 15 sheet, however
+    // thin the burr is, and nine fit a 40 x 40 sheet.
+    for half in [0.5, 0.1, 0.02, 0.002] {
+        let part = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0 + half, 10.0],
+            [5.0, 10.5],
+            [5.0 - half, 10.0],
+            [0.0, 10.0],
+        ];
+        for (side, qty) in [(15.0, 1), (40.0, 9)] {
+            for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+                let config = NestConfig {
+                    min_sep: 2.0,
+                    seed: 1,
+                    budget: 2000,
+                    strategy,
+                    ..NestConfig::default()
+                };
+                let sol = nest_controlled(
+                    std::slice::from_ref(&part),
+                    &[qty],
+                    &rect(side, side),
+                    &[],
+                    &[CARDINAL.to_vec()],
+                    &config,
+                    &[],
+                    RunControl::default(),
+                )
+                .expect("valid job");
+                assert_eq!(
+                    sol.placements.len(),
+                    qty,
+                    "{strategy:?}: burr half width {half}, sheet {side}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn true_gaps_never_fall_below_min_sep() {
+    // Simple parts take the exact offset (no decimation margin), so this measures the offsetter's
+    // rounded corners directly: angled parts, a hole, a slanted wall and an angled pin.
+    let items = vec![
+        vec![
+            [0.0, 0.0],
+            [16.0, 0.0],
+            [16.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 14.0],
+            [0.0, 14.0],
+        ],
+        rect(9.0, 4.0),
+        vec![[0.0, 0.0], [12.0, 0.0], [0.0, 12.0]],
+    ];
+    let container = vec![
+        [0.0, 0.0],
+        [60.0, 0.0],
+        [60.0, 25.0],
+        [45.0, 40.0],
+        [0.0, 40.0],
+    ];
+    let hole = vec![[25.0, 15.0], [32.0, 18.0], [28.0, 24.0]];
+    let rotations = vec![(0..24).map(|k| 15.0 * Scalar::from(k)).collect::<Vec<_>>(); 3];
+    let pin = Placement {
+        item: 1,
+        x: 12.0,
+        y: 12.0,
+        rotation_deg: 30.0,
+    };
+    for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+        for min_sep in [0.25, 1.0] {
+            for seed in 0..2 {
+                let config = NestConfig {
+                    min_sep,
+                    seed,
+                    budget: 200,
+                    strategy,
+                    separation_effort: SeparationEffort::Fast,
+                    ..NestConfig::default()
+                };
+                let sol = nest_controlled(
+                    &items,
+                    &[2, 5, 4],
+                    &container,
+                    std::slice::from_ref(&hole),
+                    &rotations,
+                    &config,
+                    std::slice::from_ref(&pin),
+                    RunControl::default(),
+                )
+                .expect("valid job");
+                let placed: Vec<_> = sol
+                    .placements
+                    .iter()
+                    .map(|p| apply_pose(&items[p.item], p.rotation_deg, p.x, p.y))
+                    .collect();
+                assert!(placed.len() > 6, "need contacts to measure");
+                for (i, a) in placed.iter().enumerate() {
+                    for b in placed[..i].iter().chain([&container, &hole]) {
+                        let gap = poly_poly_dist(a, b);
+                        assert!(
+                            gap >= min_sep - 1e-9,
+                            "{strategy:?} seed {seed}: gap {gap} under min_sep {min_sep}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

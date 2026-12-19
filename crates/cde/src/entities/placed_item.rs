@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::entities::Item;
-use crate::geometry::DTransformation;
 use crate::geometry::geo_traits::Transformable;
 use crate::geometry::primitives::SPolygon;
+use crate::geometry::{DTransformation, Transformation};
 use slotmap::new_key_type;
 use std::sync::Arc;
 
@@ -31,8 +31,18 @@ pub struct PlacedItem {
 impl PlacedItem {
     #[must_use]
     pub fn new(item: &Item, d_transf: DTransformation) -> Self {
-        let transf = d_transf.compose();
-        let shape = item.shape_cd.transform_clone(&transf);
+        Self::with_transformation(item, d_transf, &d_transf.compose())
+    }
+
+    /// [`Self::new`] with the matrix form supplied by the caller, for poses whose exact matrix is
+    /// known (cardinal rotations). `transf` must be the same pose as `d_transf`.
+    #[must_use]
+    pub fn with_transformation(
+        item: &Item,
+        d_transf: DTransformation,
+        transf: &Transformation,
+    ) -> Self {
+        let shape = item.shape_cd.transform_clone(transf);
 
         PlacedItem {
             item_id: item.id,

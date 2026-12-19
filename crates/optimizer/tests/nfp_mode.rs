@@ -36,6 +36,27 @@ fn config(strategy: PlacementStrategy, min_sep: Scalar, seed: u64, restarts: usi
 }
 
 #[test]
+fn an_extreme_column_weight_still_starts_at_the_left() {
+    // The weighted coordinate of the far candidates does not fit an `i64`.
+    let cfg = NestConfig {
+        column_weight: u32::MAX,
+        ..config(PlacementStrategy::Nfp, 0.0, 1, 1)
+    };
+    let sol = nest_with_config(
+        &[rect(10.0, 10.0)],
+        &[2],
+        &rect(3000.0, 50.0),
+        &[],
+        &cardinal_per_item(1),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(sol.placements.len(), 2);
+    let first = &sol.placements[0];
+    assert!(first.x < 11.0, "{first:?}");
+}
+
+#[test]
 fn nfp_mode_is_byte_deterministic() {
     let items = vec![rect(13.0, 7.0), rect(10.0, 10.0)];
     let qty = [4usize, 3];
@@ -332,4 +353,28 @@ fn nfp_multi_sheet_spills_and_is_deterministic() {
         a.unplaced.is_empty(),
         "everything fits across the two sheets"
     );
+}
+
+#[test]
+fn shapes_thinner_than_the_grid_do_not_panic() {
+    // The grid has 2^20 units per length unit; these lose their area to rounding.
+    let at = |x: Scalar, y: Scalar, w: Scalar, h: Scalar| {
+        vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+    };
+    let square = at(0.0, 0.0, 8.0, 8.0);
+    let place = |items: &[Vec<[Scalar; 2]>], qty: &[usize], sheet: &[[Scalar; 2]]| {
+        let config = NestConfig {
+            budget: 50,
+            strategy: PlacementStrategy::Nfp,
+            ..NestConfig::default()
+        };
+        let rotations = vec![vec![0.0, 90.0, 30.0]; items.len()];
+        nest_with_config(items, qty, sheet, &[], &rotations, &config)
+            .expect("in the domain")
+            .placements
+    };
+    let sheet = at(0.0, 0.0, 100.0, 100.0);
+    let speck = at(60.0, 8.0, 1e-9, 1e-9);
+    assert_eq!(place(&[square.clone(), speck], &[2, 1], &sheet).len(), 3);
+    assert!(place(&[square], &[2], &at(74.0, 2.0, 20.0, 1e-9)).is_empty());
 }

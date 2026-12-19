@@ -88,6 +88,8 @@ first-hand read). Corrected impact and caveats:
   saves ~0.46 s of 96.5 s (a rounding error) — the pack is sep-bound, not build-bound.
 
 ### C3 — Parallelize the pairwise build · `nfp/mod.rs:231` — REAL, byte-identical *with care*, negligible
+> **Superseded (0.7.0, §4f):** "negligible" held only for the cardinal sets measured here. With 24-pose
+> sets on concave sectors the build takes a minute and dominates the call; it is now parallel.
 - **Confirmed feasible & byte-identical** if done right: reduce into the `BTreeMap` keyed
   `(ta,ra,tb,rb)` (iteration by key, thread-order-independent), pure-integer geometry (no float
   reduction), `std::thread::scope` (never `rayon`), and preserve the mirror-derivation equivalence
@@ -257,7 +259,7 @@ part-in-part pattern. *(Original design notes:)*
 
 ### TIER 3 — Parallelism reality check.
 At `restarts=1` the pipeline is single-threaded **by determinism directive** (no threads on the
-placement-deciding path). The only sanctioned parallelism is the K-start meta-loop (`--features
+placement-deciding path). Besides the NFP pair table (§4f), the only sanctioned parallelism is the K-start meta-loop (`--features
 parallel`), which *multiplies* total work — it helps density-per-wall-clock only when the consumer
 actually wants best-of-K. **C3 (parallel build)** is defensible but <1 %. There is no
 determinism-legal way to parallelize a single start's sep tail or region queries. Recommendation:
@@ -404,6 +406,76 @@ still runs after. All-fit remnant corpus held; goldens held. Multi-start Max exp
 **Still open:** full 0c undo-log of CDE hazards; rotation B&B on NFP place; re-seed densify for
 remnant quality.
 
+## 4f. Engine control for interactive use (0.7.0, issue #6)
+
+Measured on a 10-core Mac; instruction counts are the reliable figures. Benchmarks:
+`examples/{tail_bench,prepare_bench}.rs`; `examples/parity_dump.rs` compares two revisions byte for byte.
+
+| Item | Result |
+|---|---|
+| Parallel NFP pair table, 362-vertex cone sector, 24 poses | 61.7 s → 13.9 s (4.4×; 3.9× on a busier machine), same table |
+| `Bounded` (cap 1), 13 types / 122 instances / 120×60, 4 seeds, NFP | 17.8–19.3 Ginstr, 79.7 % |
+| `Fast`, same job and seeds, NFP | 106–141 Ginstr, 79.7–80.8 % |
+| `Bounded` (cap 1), 4 seeds, sampling | 5.8–13.4 Ginstr, 75.5–79.3 % |
+| `Fast`, same seeds, sampling | 125–139 Ginstr, 79.6–82.2 % |
+| Cancel latency, long nest at 1 / 8 restarts | 6 / 17 ms |
+| Cancel latency, 24-pose cone `prepare` | 13–20 ms |
+
+**What the identity-preserving exits can and cannot do.** Skipping a leftover attempt because the part
+does not fit the largest free pocket is NOT byte-identical: the separator moves neighbours to make room.
+`run_separation` therefore returns early only when every open type fails the area bound, and densify stops
+only on a shrink step that provably cannot hold the parts, both only where no later PRNG draw can matter.
+They rarely fire at ~80 % utilisation; `Bounded` is the real lever.
+
+**Not done, on purpose.** Deriving 90°-shifted pairs by integer swap/negate: rotation quantization and
+`i_overlay` intersection rounding are not rotation-equivariant, so the table would not be guaranteed
+identical. A `prepare` scratch arena: the scratch memory is allocated inside `i_overlay`.
+
+**Cancel and `i_overlay`.** One pair of large concave parts is a single uninterruptible call, so the pair
+workers own their inputs and a cancelled `prepare` returns without joining them. Each worker then finishes
+at most the pair it is on.
+
+**Known limit.** Importing one sheet (outline plus all its holes) is a single uninterruptible step.
+Measured cancel latency with 200 holes: 75 ms at 32 vertices each, 258 ms at 128, 1.0 s at 360. The worst
+case tried, 200 zig-zag holes of 360 vertices, takes 2.4 s to import. Importing
+one part is likewise one step (0.2 s at 362 vertices, 0.5 s at 2000).
+
+**`min_sep` is a true minimum (golden re-blessed, owner decision).** The vendored offsetter drew each rounded
+corner as chords inside the arc, so footprints were up to `1 - cos(0.05)` = 0.125 % of the offset too small and
+0.6.2 gaps were typically that much below `min_sep`. `push_circumscribed_arc` now uses segments tangent to the
+arc. Straight offset edges did not move, and corners have slightly fewer vertices.
+
+The skeleton's event search also went wrong where a detail is small compared with the offset (arcs running past
+the next vertex, spikes, self-crossing outlines that left a part unplaceable), and on near-degenerate input it could
+grow without end. It is removed, with the `geo-types` dependency. `offset_shape` now moves each edge with the same
+corner arithmetic, so ordinary outlines match up to rounding, and uses the result only if it checks out: simple, nested,
+never nearer than the distance and no vertex beyond an arc corner. Otherwise `exact_offset.rs` unites the polygon
+with a band along its boundary, through `i_overlay`'s integer API on a 2^50 grid (coarser, with a margin, if that
+outline touches itself), and the same check applies. In about 195,000 offsets of awkward shapes and 720,000 of
+near-degenerate ones none was short or spiked; about 1 in 20,000 of the near-degenerate ones was refused, mostly
+outlines that cross themselves at a vertex.
+
+Decimation of curved outlines (`simplify_dp`) had its own gap: it measured distance to the chord's line, not the
+segment, so a thin slot running past the chord's end could vanish from the footprint. It now uses the segment.
+
+Holes had a gap too: they were clipped to the usable area before they were grown by their clearance, so a hole in
+the strip along the sheet's edge was dropped and parts came up to half of `min_sep` too close to it. `hole_zone` now
+decides on the grown footprint.
+
+**Pins get an area check.** The CDE compares edges, and parallel ones never count as crossing. Two equal outlines
+shifted along a tilted edge could therefore overlap unseen when rounding hid every corner contact (about 1 in 1,600
+such pairs). `overlaps_unseen` intersects each pin with the other pins, the holes and the sheet on an integer grid.
+
+Only cases with `min_sep > 0` moved: 4 of 20 in the historical golden. Locked by
+`offset_is_never_short_and_never_spikes` and `near_degenerate_outlines_get_a_true_offset` (geo), `true_gaps_never_fall_below_min_sep` and
+`a_thin_burr_does_not_block_a_part_that_fits` (optimizer).
+
+**NFP sliver holes.** Grid rounding in the concave union could leave holes a few grid units wide deep inside a
+pair NFP. The placer's CDE check always rejected their poses, so no layout was affected, but P1's soundness test
+passed only for its particular sizes: 0.6.2 footprints gave about 0.6 % bad candidates over a wider sweep.
+`nfp_pair` now drops a hole whose pose overlaps beyond rounding. Bad candidates fell to 0 of 230,322,
+placements did not change, and `prepare` time did not either.
+
 ## 5. Recommended sequence (revised after Tier 1 measurement)
 
 1. ~~**Tier 1 (proxy caching + CDE tuning)**~~ — **measured a wash** (§4). Ruled out; the sep tail is
@@ -415,7 +487,7 @@ remnant quality.
 4. ✅ **Micro-opts** — buffer hoist + capacity hints SHIPPED (byte-identical). C1 B&B + spatial-prune
    deferred (marginal after Tier 0+2).
 5. **0c** (incremental snapshot restore) + the consumer `nest_across_sheets` reuse — still open.
-6. **Drop C3** (parallel build, <1 % — subsumed by PreparedParts).
+6. ~~**Drop C3** (parallel build, <1 % — subsumed by PreparedParts).~~ Shipped in 0.7.0 (§4f).
 
 **Bottom line:** there is no free (byte-identical) way to make the 265 s pack dramatically faster —
 its cost is the separator doing real work on ~69 unplaceable parts. The decisive lever (0a) trades a

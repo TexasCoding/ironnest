@@ -114,7 +114,12 @@ impl QTHazard {
                         })
                     });
 
-                    debug_assert!(constricted_hazards.iter().filter(|h| h.is_some()).count() > 0);
+                    // FORK(ironnest): densification re-registers parts in a smaller trial sheet, and a
+                    // small one can then lie wholly outside this box (present in no quadrant).
+                    debug_assert!(
+                        constricted_hazards.iter().any(Option::is_some)
+                            || !self.qt_bbox.collides_with(&haz_shape.bbox)
+                    );
 
                     //At this point, we have resolved all quadrants that have edges colliding with them (i.e. `Partial` presence).
                     //What remain are the quadrants without any intersecting edges.

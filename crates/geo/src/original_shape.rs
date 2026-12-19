@@ -30,13 +30,12 @@ impl OriginalShape {
         let mut internal = self.shape.transform_clone(&self.pre_transform.compose());
 
         // FORK(ironnest): collision-footprint decimation path, taken only for HIGH-VERTEX shapes (the
-        // curved parts/containers that are both slow and slightly under-reserved by the polygonal
-        // offsetter). Douglas–Peucker simplify FIRST, then offset by `offset + tol`. Because DP keeps
-        // the simplified boundary within `tol` of the original, offsetting by the extra `+tol` makes
+        // curved parts/containers that are slow to collide). Douglas–Peucker simplify FIRST, then
+        // offset by `offset + tol`. Because DP keeps the simplified boundary within `tol` of the original, offsetting by the extra `+tol` makes
         // the result a superset of `original ⊕ disk(offset)` for Inflate (and, symmetrically, a subset
-        // of `original ⊖ disk(offset)` for Deflate). Empirically `tol` is also ~100× the offsetter's
-        // polygonal curve deficit, so it covers that too — keeping placed *original* outlines ≥ the
-        // intended clearance from each other AND from a curved container boundary. The gate on vertex
+        // of `original ⊖ disk(offset)` for Deflate). The offsetter itself never comes out short (its
+        // rounded corners go around the arc), so placed *original* outlines stay ≥ the intended
+        // clearance from each other AND from a curved container boundary. The gate on vertex
         // count keeps simple parts and low-vertex containers (incl. axis-aligned sheets) on the exact
         // path below, so their behavior — and the determinism golden — is byte-for-byte unchanged.
         // `self.shape` (the original outline that drives the reported placement frame) is never touched.

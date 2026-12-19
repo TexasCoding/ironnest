@@ -47,11 +47,24 @@ impl SPolygon {
         if points.len() < 3 {
             bail!("Simple polygon must have at least 3 points: {points:?}");
         }
+        // FORK(ironnest): upstream panicked on NaN further down.
+        if !points.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+            bail!("Simple polygon has a coordinate that is not finite: {points:?}");
+        }
         if points.iter().unique().count() != points.len() {
             bail!("Simple polygon should not contain duplicate points: {points:?}");
         }
         if let Some((e1_idx, e2_idx)) = SPolygon::find_self_intersection(&points) {
             bail!("Simple polygon contains intersecting edges {e1_idx} and {e2_idx}: {points:?}");
+        }
+
+        // FORK(ironnest): points on one horizontal or vertical line enclose nothing, but rounding can give
+        // the shoelace sum below a tiny area, and the bounding box would then panic.
+        #[allow(clippy::float_cmp)] // exactly on one line
+        let flat =
+            points.iter().all(|p| p.0 == points[0].0) || points.iter().all(|p| p.1 == points[0].1);
+        if flat {
+            bail!("Simple polygon has no area: {points:?}");
         }
 
         let area = match SPolygon::calculate_area(&points) {
@@ -65,6 +78,10 @@ impl SPolygon {
         };
 
         let diameter = SPolygon::calculate_diameter(points.clone());
+        // FORK(ironnest): the searches below cannot work with lengths whose squares overflow.
+        if !area.is_finite() || !diameter.is_finite() {
+            bail!("Simple polygon is too large: {points:?}");
+        }
         let bbox = SPolygon::generate_bounding_box(&points);
         let poi = SPolygon::calculate_poi(&points, diameter)?;
 
@@ -204,7 +221,21 @@ impl SPolygon {
         c_x /= 6.0 * area;
         c_y /= 6.0 * area;
 
-        (c_x, c_y).into()
+        // FORK(ironnest): for a shape tiny next to its coordinates the sums above cancel to noise, which can
+        // lie anywhere. The centroid is always inside the bounding box.
+        let within = |c: Scalar, lo: Scalar, hi: Scalar| {
+            if c >= lo && c <= hi {
+                c
+            } else if c > hi {
+                hi
+            } else {
+                lo
+            }
+        };
+        Point(
+            within(c_x, self.bbox.x_min, self.bbox.x_max),
+            within(c_y, self.bbox.y_min, self.bbox.y_max),
+        )
     }
 
     fn find_self_intersection(points: &[Point]) -> Option<(usize, usize)> {

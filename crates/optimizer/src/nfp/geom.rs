@@ -46,7 +46,9 @@ pub fn unquantize(n: i64) -> Scalar {
 }
 
 /// Exact doubled signed area (shoelace) of a ring, in i128 (docs/03 §8 rule 4: every self-written
-/// predicate accumulates in i128 — the orient2d-class worst case exceeds i64).
+/// predicate accumulates in i128 — the orient2d-class worst case exceeds i64). The area of a simple ring
+/// in the domain always fits, but the partial sums of a spiral may not: they wrap, which leaves the
+/// total exact.
 #[must_use]
 pub fn area2(ring: &[IPt]) -> i128 {
     let n = ring.len();
@@ -54,7 +56,8 @@ pub fn area2(ring: &[IPt]) -> i128 {
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
-        acc += i128::from(a.x) * i128::from(b.y) - i128::from(b.x) * i128::from(a.y);
+        let term = i128::from(a.x) * i128::from(b.y) - i128::from(b.x) * i128::from(a.y);
+        acc = acc.wrapping_add(term);
     }
     acc
 }
@@ -330,6 +333,17 @@ mod tests {
 
     fn pt(x: i64, y: i64) -> IPt {
         IPt::new(x, y)
+    }
+
+    #[test]
+    fn area_is_exact_when_partial_sums_leave_i128() {
+        // Forty turns in and thirty-nine back out: the sum peaks far above `i128::MAX`.
+        let r = 1i64 << 60;
+        let turn = [pt(-r, -r), pt(r, -r), pt(r, r), pt(-r, r)];
+        let mut ring: Vec<IPt> = (0..40).flat_map(|_| turn).collect();
+        ring.push(turn[0]);
+        ring.extend((0..39).flat_map(|_| [turn[3], turn[2], turn[1], turn[0]]));
+        assert_eq!(area2(&ring), 2 * (1i128 << 122));
     }
 
     #[test]

@@ -9,15 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
-name = "approx"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -81,17 +72,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b09cf3155332e944990140d967ff5eceb70df778b34f77d8075db46e4704e6d8"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "geo-types"
-version = "0.7.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94776032c45f950d30a13af6113c2ad5625316c9abfbccee4dd5a6695f8fe0f5"
-dependencies = [
- "approx",
- "num-traits",
- "serde",
 ]
 
 [[package]]
@@ -167,14 +147,14 @@ dependencies = [
 
 [[package]]
 name = "ironnest"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "ironnest-optimizer",
 ]
 
 [[package]]
 name = "ironnest-cde"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "float-cmp",
@@ -187,11 +167,11 @@ dependencies = [
 
 [[package]]
 name = "ironnest-geo"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "float-cmp",
- "geo-types",
+ "i_overlay",
  "itertools",
  "libm",
  "log",
@@ -203,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "ironnest-optimizer"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "i_overlay",
  "insta",
@@ -214,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "ironnest-py"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "ironnest",
  "pyo3",
@@ -303,7 +283,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
- "libm",
 ]
 
 [[package]]

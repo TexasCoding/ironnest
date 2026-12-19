@@ -66,7 +66,9 @@ keeps the byte-identical determinism contract — the same arguments always repr
   - `"fast"` — skip provably-hopeless placements + a reduced budget: **~15× faster** on
     over-subscribed jobs (a deliberately different, still-feasible layout);
   - `"max"` — a **densification / compaction** pass that shrinks the pack toward one corner to leave
-    the largest usable **remnant** (a clean free strip) at the sheet's end.
+    the largest usable **remnant** (a clean free strip) at the sheet's end;
+  - `"bounded"` — stop after `max_failed_inserts` failed leftover inserts (default `1`). The cheapest
+    tier for interactive, over-subscribed jobs; a different layout from `"fast"`.
 - **`column_weight`** — the Left-Bottom-Fill horizontal weight for NFP placement (default `10`);
   lowering it toward `3` closes vertical gaps between irregular parts.
 
@@ -79,6 +81,29 @@ placements, unplaced = ironnest.nest(
 )
 ```
 
+### Interactive use: cancel, progress, threads, pinned parts
+
+`nest`, `nest_multi`, `prepare` and `PreparedParts.nest` accept three controls that **never** change the
+result:
+
+```python
+token = ironnest.CancelToken()          # token.cancel() from any thread
+try:
+    placements, unplaced = ironnest.nest(
+        items, qty, container, holes=[], min_sep=0.375,
+        rotations=[0, 90, 180, 270], seed=1, budget=400,
+        cancel=token,                   # raises ironnest.Cancelled, never a partial layout
+        progress=lambda e: print(e["phase"], e["placed"], "/", e["demand"]),
+        max_threads=4,
+        fixed=[(0, 12.0, 8.0, 90.0)],   # pinned: placed first, never moved, counts toward qty
+    )
+except ironnest.Cancelled:
+    ...
+```
+
+The progress callable may run on an engine worker thread. `fixed` does change the layout, and is available
+on `nest` and `PreparedParts.nest` only.
+
 ### Reusing a part library across many containers
 
 For *part-in-part* workloads — nesting one part set into many parent shapes — **`prepare`** builds the
@@ -90,6 +115,9 @@ prepared = ironnest.prepare(items, rotations=[0, 90, 180, 270], min_sep=0.375, s
 for parent in parents:
     placements, unplaced = prepared.nest(qty, parent, holes=[], seed=1, budget=400)
 ```
+
+One handle can serve any number of threads at once. `prepared.nbytes` estimates its size, and
+`to_bytes()` / `PreparedParts.from_bytes()` (or `pickle`) persist it for the **same** ironnest version.
 
 ## Why it exists
 
@@ -152,6 +180,10 @@ A complete, end-to-end deterministic nester, shipping as a PyPI wheel.
   budgets under Max, and pose-only snapshots — ~100× wall cut on the remnant corpus with remnant
   quality held ([`docs/04`](docs/04-performance-remediation-plan.md) §4e). Full/Fast defaults and
   goldens unchanged.
+- **Engine control (v0.7.0).** Cancel tokens, progress, a thread cap, pinned parts, the `"bounded"` tier,
+  parallel NFP `prepare`, and persistent handles. `min_sep` is now a true minimum gap, which moves layouts
+  that use it ([`CHANGELOG`](CHANGELOG.md),
+  [`docs/04`](docs/04-performance-remediation-plan.md) §4f).
 
 **Next:** Phase 5 — integration into the first consumer (a plasma CAD/CAM application). See
 [`docs/00-ironnest-architecture-and-plan.md`](docs/00-ironnest-architecture-and-plan.md) (the plan)

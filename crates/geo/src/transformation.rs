@@ -42,6 +42,33 @@ impl Transformation {
         }
     }
 
+    /// The exact matrix (entries ∈ {0, ±1}, zero trig) of a rotation by a multiple of 90°, or `None`
+    /// for any other angle.
+    #[must_use]
+    pub fn from_cardinal_degrees(degrees: Scalar) -> Option<Self> {
+        // Test divisibility first (`%` is exact): `rem_euclid` may round a near-miss such as
+        // -89.99999999999999 up to exactly 270.
+        #[allow(clippy::float_cmp)] // exactness is the point
+        if degrees % 90.0 != 0.0 {
+            return None;
+        }
+        #[allow(clippy::float_cmp)]
+        let (sin, cos) = match degrees.rem_euclid(360.0) {
+            0.0 => (0.0, 1.0),
+            90.0 => (1.0, 0.0),
+            180.0 => (0.0, -1.0),
+            270.0 => (-1.0, 0.0),
+            _ => return None,
+        };
+        let n = |v: Scalar| NotNan::new(v).expect("literal");
+        let mut matrix = EMPTY_MATRIX;
+        matrix[0][0] = n(cos);
+        matrix[0][1] = n(-sin);
+        matrix[1][0] = n(sin);
+        matrix[1][1] = n(cos);
+        Some(Self { matrix })
+    }
+
     /// Applies a rotation to `self`.
     #[must_use]
     pub fn rotate(mut self, angle: Scalar) -> Self {

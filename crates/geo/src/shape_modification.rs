@@ -4,11 +4,13 @@
 
 use crate::Scalar;
 use itertools::Itertools;
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
+use crate::buffer::{MAX_ARC_OVERSHOOT, offset_corners};
+use crate::exact_offset::{GRID_BITS, exact_offset, is_sliver};
 use crate::fpa::FPA;
 use crate::geo_traits::{CollidesWith, DistanceTo};
 use crate::primitives::Edge;
@@ -168,8 +170,7 @@ pub fn simplify_shape(
 /// offsets the original exactly — so simple parts and low-vertex containers (incl. axis-aligned sheets,
 /// where the offset is already exact) keep byte-for-byte behavior and the determinism golden is
 /// untouched. 32 sits well above any hand-defined polygon yet far below the hundreds-of-vertex curved
-/// shells (e.g. developed cone/reducer outlines) that are both slow and slightly under-reserved on
-/// curves by the polygonal offsetter.
+/// shells (e.g. developed cone/reducer outlines) that are slow to collide.
 pub const DECIMATION_MIN_VERTICES: usize = 32;
 
 /// FORK(ironnest): Deterministic Douglas–Peucker simplification of a **closed** polygon, used to
@@ -180,13 +181,12 @@ pub const DECIMATION_MIN_VERTICES: usize = 32;
 /// Every retained vertex is an original vertex and DP guarantees no point of the original boundary
 /// lies more than `tol` from the simplified boundary. The caller therefore offsets the result
 /// outward by **`offset + tol`**: the `+tol` exactly compensates DP's bounded inward deviation so the
-/// offset footprint is a superset of `original ⊕ disk(offset)` (and the same margin swamps the
-/// straight-skeleton offsetter's sub-mil polygonal curve deficit). This is what keeps two placed
-/// *original* outlines ≥ `2·offset` apart on curved parts where exact offsetting under-reserved.
+/// offset footprint is a superset of `original ⊕ disk(offset)`. This is what keeps two placed
+/// *original* outlines ≥ `2·offset` apart on decimated curved parts.
 ///
 /// DETERMINISM(ironnest): pure `+ − × ÷` and comparisons — no transcendentals, no `mul_add`, no
 /// hashing, and the kept-vertex set is independent of evaluation order — so it is byte-identical on
-/// every target. The perpendicular-distance test is squared (`cross² > tol²·len²`) to avoid `sqrt`
+/// every target. The distance test is squared (`cross² > tol²·len²` beside the chord) to avoid `sqrt`
 /// and any sign/zero edge case. Closed-ring DP splits at vertex 0 and the vertex farthest from it
 /// (lowest index breaks ties), then runs standard open-polyline DP on the two arcs.
 #[must_use]
@@ -240,20 +240,27 @@ fn dp_mark(pts: &[Point], from: usize, to: usize, n: usize, tol2: Scalar, keep: 
         let (dx, dy) = (end.0 - start.0, end.1 - start.1);
         let seg2 = dx * dx + dy * dy;
 
-        // Farthest vertex on the arc from the chord start→end. For a fixed chord, perpendicular
-        // distance is monotone in |cross|, so track the max of `cross²` (or point-distance² if the
-        // chord is degenerate, i.e. start == end).
+        // Farthest vertex on the arc from the SEGMENT start→end, by squared distance times `seg2` (or
+        // the plain squared distance if the chord is degenerate, i.e. start == end). Past the ends of
+        // the segment the distance to its line says nothing: a thin slot lying along that line would
+        // vanish, however long it is.
         let mut farthest: Option<usize> = None;
         let mut best_metric2 = 0.0;
         let mut idx = (from + 1) % n;
         while idx != to {
             let p = pts[idx];
-            let metric2 = if seg2 > 0.0 {
-                let cross = dx * (p.1 - start.1) - dy * (p.0 - start.0);
-                cross * cross
-            } else {
-                let (ex, ey) = (p.0 - start.0, p.1 - start.1);
+            let (ex, ey) = (p.0 - start.0, p.1 - start.1);
+            let along = ex * dx + ey * dy;
+            let metric2 = if seg2 <= 0.0 {
                 ex * ex + ey * ey
+            } else if along < 0.0 {
+                (ex * ex + ey * ey) * seg2
+            } else if along > seg2 {
+                let (fx, fy) = (p.0 - end.0, p.1 - end.1);
+                (fx * fx + fy * fy) * seg2
+            } else {
+                let cross = dx * ey - dy * ex;
+                cross * cross
             };
             if metric2 > best_metric2 {
                 best_metric2 = metric2;
@@ -463,46 +470,79 @@ impl CornerType {
 }
 
 /// Offsets a [`SPolygon`] by a certain `distance` either inwards or outwards depending on the [`ShapeModifyMode`].
-/// Relies on the **vendored** straight-skeleton offsetter ([`crate::buffer`], ex-`geo-buffer 0.2`).
+/// If nothing is left, or no valid outline could be built, returns an error. If an inward offset falls
+/// apart, returns the largest piece.
 ///
-/// DETERMINISM(ironnest) — this was docs/00 hazard #2 / docs/01 plan-risk #2 (the lone cross-platform
-/// residual): upstream `geo-buffer`'s rounded arc-joins called **std** `f64::sin`/`cos` (platform C
-/// libm, ULP-divergent). We vendored the offsetter and routed those two lines through the pure-Rust
-/// `libm` crate, so this output — which feeds `OriginalShape::convert_to_internal` → the item's
-/// collision shape whenever `min_item_separation != 0` — is now **byte-identical on every target**.
-/// The x-platform golden covers a nonzero-`min_sep` case as proof.
+/// FORK(ironnest): upstream called the `geo-buffer` crate, whose trig is platform dependent (docs/00
+/// hazard #2) and whose outlines could be short, spiked or self-crossing. The edges are now moved one by
+/// one ([`crate::buffer`]), matching upstream up to rounding, and the result is used only if it checks out as
+/// the true offset ([`is_offset`]). Otherwise [`crate::exact_offset`] builds it, and is checked too.
+///
+/// DETERMINISM(ironnest): `libm` trig, plain `f64` arithmetic and integer booleans, so the output is
+/// byte-identical on every target. The x-platform golden covers both paths.
 pub fn offset_shape(sp: &SPolygon, mode: ShapeModifyMode, distance: Scalar) -> Result<SPolygon> {
-    let offset = match mode {
-        ShapeModifyMode::Deflate => -distance,
-        ShapeModifyMode::Inflate => distance,
-    };
-
-    // Convert the SPolygon to a geo_types::Polygon. f64-native throughout — no f32 round-trip.
-    let geo_poly =
-        geo_types::Polygon::new(sp.vertices.iter().map(|p| (p.0, p.1)).collect(), vec![]);
-
-    // Create the offset polygon (vendored, libm-deterministic).
-    let geo_poly_offsets = crate::buffer::buffer_polygon_rounded(&geo_poly, offset).0;
-
-    let geo_poly_offset = match geo_poly_offsets.len() {
-        0 => bail!("Offset resulted in an empty polygon"),
-        1 => &geo_poly_offsets[0],
-        _ => {
-            // If there are multiple polygons, we take the first one.
-            // This can happen if the offset creates multiple disconnected parts.
-            warn!("Offset resulted in multiple polygons, taking the first one.");
-            &geo_poly_offsets[0]
+    let pts = sp.vertices.iter().map(|p| (p.0, p.1).into()).collect_vec();
+    let corners = offset_corners(&pts, distance, mode == ShapeModifyMode::Inflate)
+        .map(|ring| ring.iter().map(|c| Point(c.0, c.1)).collect_vec())
+        .filter(|ring| !is_sliver(ring));
+    if let Some(ring) = corners
+        && let Ok(shape) = spolygon_from_ring(ring)
+        && is_offset(sp, &shape, mode, distance, distance)
+    {
+        return Ok(shape);
+    }
+    for bits in GRID_BITS {
+        let Some((ring, built)) = exact_offset(&sp.vertices, mode, distance, bits) else {
+            bail!("Offset resulted in an empty polygon");
+        };
+        if let Ok(shape) = spolygon_from_ring(ring)
+            && is_offset(sp, &shape, mode, distance, built)
+        {
+            return Ok(shape);
         }
+    }
+    bail!("Offset has no valid outline");
+}
+
+/// Whether `offset` is an outline around (`Inflate`) or inside (`Deflate`) `sp` that stays `min` away
+/// from it everywhere and has no vertex farther than the corner of an arc of radius `max`.
+fn is_offset(
+    sp: &SPolygon,
+    offset: &SPolygon,
+    mode: ShapeModifyMode,
+    min: Scalar,
+    max: Scalar,
+) -> bool {
+    // Rounding only: of the distance, of the shape's size, and of coordinates far from the origin.
+    let b = sp.bbox;
+    let farthest = [b.x_min, b.x_max, b.y_min, b.y_max]
+        .into_iter()
+        .fold(0.0, |m: Scalar, v| m.max(v.abs()));
+    let slack = 1e-9 * min + 1e-13 * sp.diameter + 4.0 * Scalar::EPSILON * farthest;
+    let (lo, hi) = ((min - slack).max(0.0), max * MAX_ARC_OVERSHOOT + slack);
+    let sq_distance = |p: &Point, shape: &SPolygon| {
+        shape
+            .edge_iter()
+            .map(|e| e.sq_distance_to(p))
+            .fold(Scalar::INFINITY, Scalar::min)
     };
-
-    // Convert back to an internal `SPolygon`.
-    let points = geo_poly_offset
-        .exterior()
-        .points()
-        .map(|p| Point(p.x(), p.y()))
-        .collect_vec();
-
-    spolygon_from_ring(points)
+    let nested = match mode {
+        ShapeModifyMode::Inflate => offset.collides_with(&sp.vertices[0]),
+        ShapeModifyMode::Deflate => sp.collides_with(&offset.vertices[0]),
+    };
+    nested
+        && offset
+            .vertices
+            .iter()
+            .all(|p| (lo * lo..=hi * hi).contains(&sq_distance(p, sp)))
+        && sp
+            .vertices
+            .iter()
+            .all(|p| sq_distance(p, offset) >= lo * lo)
+        // With every vertex clear of the other outline, only edges that cross are left to rule out.
+        && !offset
+            .edge_iter()
+            .any(|a| sp.edge_iter().any(|b| a.collides_with(&b)))
 }
 
 /// Builds an [`SPolygon`] from the exterior ring produced by the offsetter.

@@ -344,7 +344,8 @@ is the spike's jagua number.
   demand across sheets with deterministic per-sheet seeds. Re-exported via `crates/ironnest`; bound in
   the wheel (`nest(holes)` + `nest_multi`, validated `import ironnest` + pytest). A `sheet-with-hole`
   case joined the cross-platform golden (the no-hole cases stayed byte-identical).
-- **Determinism hardening — deterministic min-sep offsetter. ✅ DONE (2026-06-21).** Resolved risk #2
+- **Determinism hardening — deterministic min-sep offsetter. ✅ DONE (2026-06-21).** (Superseded in
+  0.7.0: the skeleton and `geo-types` are gone, see docs/04 §4f.) Resolved risk #2
   (the lone cross-platform residual): replaced `geo-buffer` (whose rounded arc-joins called std
   `sin`/`cos`) by **vendoring** its straight-skeleton offsetter into `crates/geo/src/buffer/` and
   routing the two `rotate_by` trig lines through `libm` (byte-identical on every target). The two
@@ -361,6 +362,7 @@ is the spike's jagua number.
 1. ~~**f64 port size**~~ **RESOLVED** (verified): typed rewrite of ~41 files, mechanical, ~1–2
    days; no `fsize` flag exists. Mitigated by adding our own `Scalar` alias. See `01-…md` §A.
 2. ~~**Cross-platform byte-identity — the `geo-buffer` offset residual**~~ **RESOLVED (2026-06-21).**
+   (Offsetter replaced in 0.7.0, still on `libm`; see docs/04 §4f.)
    This was the lone residual after the Phase-1 fork: `geo-buffer 0.2`'s rounded arc-joins called std
    `f64::sin`/`cos` (its `ray::rotate_by`), platform-divergent, active whenever `min_item_separation
    != 0`. **Fixed by vendoring** the straight-skeleton offsetter into `crates/geo/src/buffer/` and

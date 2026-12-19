@@ -23,8 +23,8 @@
 //!   deterministic op history); it is part of the contract, so it is dumped unsorted.
 
 use ironnest_optimizer::{
-    NestConfig, Placement, PlacementStrategy, Scalar, SeparationEffort, nest, nest_multistart,
-    nest_per_item, nest_with_config,
+    NestConfig, Placement, PlacementStrategy, RunControl, Scalar, SeparationEffort, nest,
+    nest_controlled, nest_multistart, nest_per_item, nest_with_config,
 };
 use std::fmt::Write as _;
 
@@ -505,6 +505,140 @@ fn write_solution(out: &mut String, placements: &[Placement], unplaced: &[usize]
     writeln!(out).unwrap();
 }
 
+/// The 0.7.0 opt-in features (issue #6): the bounded leftover tail and pinned parts, plus
+/// parts whose offset takes the integer union. A separate dump with its own snapshot, apart from the
+/// historical cases.
+fn dump_opt_in() -> String {
+    let mut out = String::new();
+    let ell = vec![
+        [0.0, 0.0],
+        [16.0, 0.0],
+        [16.0, 5.0],
+        [5.0, 5.0],
+        [5.0, 14.0],
+        [0.0, 14.0],
+    ];
+    let items = [ell, rect(9.0, 4.0), rect(6.0, 6.0)];
+    let qty = [4, 6, 6];
+    let sheet = rect(40.0, 30.0);
+    let rots = vec![CARDINAL.to_vec(); items.len()];
+    // Pinned off-grid and off the allowed rotation set (30°): the arbitrary-angle obstacle path.
+    let pins = [
+        Placement {
+            item: 1,
+            x: 20.0,
+            y: 12.0,
+            rotation_deg: 30.0,
+        },
+        Placement {
+            item: 2,
+            x: 1.0,
+            y: 1.0,
+            rotation_deg: 0.0,
+        },
+    ];
+    for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+        for (name, separation_effort, fixed) in [
+            (
+                "bounded-0",
+                SeparationEffort::Bounded {
+                    max_failed_inserts: 0,
+                },
+                &[][..],
+            ),
+            (
+                "bounded-2",
+                SeparationEffort::Bounded {
+                    max_failed_inserts: 2,
+                },
+                &[],
+            ),
+            ("fixed-fast", SeparationEffort::Fast, &pins),
+            ("fixed-max", SeparationEffort::Max, &pins),
+        ] {
+            writeln!(out, "# {name} {strategy:?}").unwrap();
+            let sol = nest_controlled(
+                &items,
+                &qty,
+                &sheet,
+                &[],
+                &rots,
+                &NestConfig {
+                    min_sep: 0.25,
+                    seed: 9,
+                    budget: 300,
+                    restarts: 2,
+                    strategy,
+                    separation_effort,
+                    column_weight: 10,
+                },
+                fixed,
+                RunControl::default(),
+            )
+            .expect("in-domain, valid pins");
+            write_solution(&mut out, &sol.placements, &sol.unplaced);
+        }
+    }
+
+    // Details small against `min_sep` (a burr, a narrow notch, a small step): footprints and the wall
+    // come from the integer-union offset (`ironnest-geo`'s `exact_offset`).
+    let burr = vec![
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [5.1, 10.0],
+        [5.0, 10.5],
+        [4.9, 10.0],
+        [0.0, 10.0],
+    ];
+    let notched = vec![
+        [0.0, 0.0],
+        [9.0, 0.0],
+        [9.0, 6.0],
+        [4.6, 6.0],
+        [4.5, 2.0],
+        [4.4, 6.0],
+        [3.0, 6.0],
+        [2.8, 6.3],
+        [0.0, 6.3],
+    ];
+    let mut wall = rect(44.0, 30.0);
+    wall.splice(2..2, [[44.0, 14.0], [43.0, 14.2], [44.0, 14.4]]);
+    for strategy in [PlacementStrategy::Sampling, PlacementStrategy::Nfp] {
+        writeln!(out, "# exact-offset {strategy:?}").unwrap();
+        let sol = nest_controlled(
+            &[burr.clone(), notched.clone()],
+            &[6, 8],
+            &wall,
+            &[vec![
+                [20.0, 12.0],
+                [23.0, 12.0],
+                [23.0, 15.0],
+                [21.4, 15.0],
+                [21.5, 15.4],
+            ]],
+            &vec![vec![0.0, 37.0, 90.0, 180.0]; 2],
+            &NestConfig {
+                min_sep: 2.0,
+                seed: 4,
+                budget: 300,
+                strategy,
+                separation_effort: SeparationEffort::Fast,
+                ..NestConfig::default()
+            },
+            &[],
+            RunControl::default(),
+        )
+        .expect("in-domain");
+        write_solution(&mut out, &sol.placements, &sol.unplaced);
+    }
+    out
+}
+
 fn main() {
-    print!("{}", dump());
+    if std::env::args().nth(1).as_deref() == Some("opt-in") {
+        print!("{}", dump_opt_in());
+    } else {
+        print!("{}", dump());
+    }
 }

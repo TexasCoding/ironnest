@@ -8,7 +8,7 @@ use crate::collision_detection::{CDESnapshot, CDEngine};
 use crate::entities::Item;
 use crate::entities::{Container, Instance};
 use crate::entities::{PItemKey, PlacedItem};
-use crate::geometry::DTransformation;
+use crate::geometry::{DTransformation, Transformation};
 use crate::util::assertions;
 use slotmap::SlotMap;
 
@@ -106,9 +106,26 @@ impl Layout {
     /// Places an item in the layout at a specific position by applying a transformation.
     /// Returns the unique key for the placed item.
     pub fn place_item(&mut self, item: &Item, d_transformation: DTransformation) -> PItemKey {
-        let pk = self
-            .placed_items
-            .insert(PlacedItem::new(item, d_transformation));
+        self.insert_placed(PlacedItem::new(item, d_transformation))
+    }
+
+    /// [`Self::place_item`] with the pose's matrix supplied by the caller
+    /// (see [`PlacedItem::with_transformation`]).
+    pub fn place_item_with(
+        &mut self,
+        item: &Item,
+        d_transformation: DTransformation,
+        transf: &Transformation,
+    ) -> PItemKey {
+        self.insert_placed(PlacedItem::with_transformation(
+            item,
+            d_transformation,
+            transf,
+        ))
+    }
+
+    fn insert_placed(&mut self, placed: PlacedItem) -> PItemKey {
+        let pk = self.placed_items.insert(placed);
         let pi = &self.placed_items[pk];
         let hazard = Hazard::new((pk, pi).into(), pi.shape.clone(), true);
 

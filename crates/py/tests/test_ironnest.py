@@ -391,3 +391,141 @@ def test_prepare_releases_the_gil():
     assert nest_gap < 0.2, (
         f"PreparedParts.nest stalled the heartbeat {nest_gap * 1e3:.0f} ms — it should release the GIL"
     )
+
+
+# --- Issue #6: cancel, progress, thread cap, bounded tail, pins, persistence ---------------------
+
+_ELL = [(0.0, 0.0), (16.0, 0.0), (16.0, 5.0), (5.0, 5.0), (5.0, 14.0), (0.0, 14.0)]
+_JOB = dict(
+    items=[_ELL, _rect(9.0, 4.0), _rect(6.0, 6.0)],
+    qty=[2, 3, 3],
+    container=_rect(27.0, 22.0),
+    holes=[],
+    min_sep=0.25,
+    rotations=CARDINAL,
+    seed=21,
+    budget=200,
+)
+
+
+@pytest.mark.parametrize("strategy", ["sampling", "nfp"])
+@pytest.mark.parametrize("effort", ["fast", "max"])
+def test_unused_controls_are_byte_identical(strategy, effort):
+    kw = dict(_JOB, strategy=strategy, separation_effort=effort, restarts=2)
+    base = ironnest.nest(**kw)
+    events = []
+    for max_threads in (None, 1, 8):
+        got = ironnest.nest(
+            **kw, cancel=ironnest.CancelToken(), progress=events.append, max_threads=max_threads
+        )
+        assert got == base
+    assert {"construct", "separate"} <= {e["phase"] for e in events}
+    assert set(events[0]) == {"phase", "starts_done", "starts_total", "placed", "demand"}
+
+
+def test_cancelled_token_raises_everywhere():
+    token = ironnest.CancelToken()
+    assert not token.cancelled
+    token.cancel()
+    assert token.cancelled
+    with pytest.raises(ironnest.Cancelled):
+        ironnest.nest(**_JOB, cancel=token)
+    with pytest.raises(ironnest.Cancelled):
+        ironnest.prepare(_JOB["items"], CARDINAL, 0.25, cancel=token)
+    handle = ironnest.prepare(_JOB["items"], CARDINAL, 0.25)
+    with pytest.raises(ironnest.Cancelled):
+        handle.nest(_JOB["qty"], _JOB["container"], [], 1, 200, cancel=token)
+    sheets = [(_JOB["container"], [])]
+    with pytest.raises(ironnest.Cancelled):
+        ironnest.nest_multi(
+            _JOB["items"], _JOB["qty"], sheets, 0.25, CARDINAL, 1, 200, cancel=token
+        )
+
+
+@pytest.mark.parametrize("restarts", [1, 8])
+def test_cancel_interrupts_a_long_nest(restarts):
+    """Cancel from another thread mid-separation. The bound is loose for shared CI runners."""
+    token = ironnest.CancelToken()
+    started = threading.Event()
+    fired = []
+
+    def canceller():
+        started.wait(timeout=30)
+        time.sleep(0.2)
+        fired.append(time.perf_counter())
+        token.cancel()
+
+    t = threading.Thread(target=canceller, daemon=True)
+    t.start()
+    with pytest.raises(ironnest.Cancelled):
+        ironnest.nest(
+            [_ELL, _rect(9.0, 4.0), _rect(6.0, 6.0)],
+            [40, 40, 40],
+            _rect(90.0, 60.0),
+            [],
+            0.25,
+            CARDINAL,
+            1,
+            400,
+            restarts=restarts,
+            cancel=token,
+            progress=lambda _e: started.set(),
+        )
+    elapsed = time.perf_counter() - fired[0]
+    t.join()
+    print(f"cancel latency r{restarts}: {elapsed * 1000:.1f} ms")
+    assert elapsed < 2.0
+
+
+def test_progress_exception_propagates():
+    class Boom(Exception):
+        pass
+
+    def sink(_event):
+        raise Boom("stop")
+
+    with pytest.raises(Boom):
+        ironnest.nest(**_JOB, restarts=3, progress=sink)
+
+
+def test_invalid_control_arguments():
+    with pytest.raises(ValueError):
+        ironnest.nest(**_JOB, max_threads=0)
+    with pytest.raises(ValueError):
+        ironnest.nest(**_JOB, separation_effort="fast", max_failed_inserts=1)
+    with pytest.raises(TypeError):
+        ironnest.nest(**_JOB, cancel=object())
+
+
+@pytest.mark.parametrize("strategy", ["sampling", "nfp"])
+def test_fixed_parts(strategy):
+    pin = (2, 0.5, 0.5, 0.0)
+    placements, unplaced = ironnest.nest(
+        **_JOB,
+        strategy=strategy,
+        separation_effort="bounded",
+        max_failed_inserts=1,
+        fixed=[pin],
+    )
+    assert placements[0] == pin
+    assert len(placements) + len(unplaced) == sum(_JOB["qty"])
+    with pytest.raises(ValueError, match=r"fixed\[1\]"):
+        ironnest.nest(**_JOB, strategy=strategy, fixed=[pin, (2, 3.0, 3.0, 0.0)])
+
+
+@pytest.mark.parametrize("strategy", ["sampling", "nfp"])
+def test_prepared_parts_persist(strategy):
+    import pickle
+
+    handle = ironnest.prepare(_JOB["items"], CARDINAL, 0.25, strategy=strategy)
+    assert handle.nbytes > 0
+    args = (_JOB["qty"], _JOB["container"], [], 3, 200)
+    base = handle.nest(*args, separation_effort="fast")
+    for copy in (
+        ironnest.PreparedParts.from_bytes(handle.to_bytes()),
+        pickle.loads(pickle.dumps(handle)),
+    ):
+        assert copy.min_sep == handle.min_sep
+        assert copy.nest(*args, separation_effort="fast") == base
+    with pytest.raises(ValueError):
+        ironnest.PreparedParts.from_bytes(handle.to_bytes()[:-1])

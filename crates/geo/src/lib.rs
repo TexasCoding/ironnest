@@ -14,9 +14,8 @@
 //!   the pure-Rust [`libm`] crate (byte-identical across platforms). Rotation trig DOES run on the
 //!   placement path (`DTransformation::compose()` per placed item); determinism holds *because* it
 //!   routes through `libm`, never std. This MUST stay `libm` — see the note on `rot_m`.
-//! - **`shape_modification.rs`** — the min-separation offsetter still routes through `geo-buffer`
-//!   (pinned). It is the one remaining cross-platform residual (plan risk #2) and must be proven
-//!   bit-stable in the x-platform golden, or replaced with our own deterministic offsetter.
+//! - **`shape_modification.rs`** — the min-separation offset: edges moved one by one (`buffer/`, `libm`
+//!   trig), or an `i_overlay` integer union (`exact_offset.rs`) where that outline is not valid.
 //!
 //! Lints: jagua's upstream quality posture is preserved, plus the workspace determinism gate
 //! (`clippy::disallowed_{types,methods}`).
@@ -62,9 +61,12 @@ mod transformation;
 
 mod original_shape;
 
-/// Vendored straight-skeleton polygon offsetter (geo-buffer 0.2.0, Apache-2.0), forked for
-/// determinism (libm trig) and to drop the `geo` dependency. Used by [`shape_modification`].
+/// Corner-by-corner polygon offset, derived from geo-buffer 0.2.0 (Apache-2.0). Used by
+/// [`shape_modification`].
 mod buffer;
+
+/// Offset built as an exact integer union, for outlines where the corner-by-corner one is not valid.
+mod exact_offset;
 
 /// Set of functions to modify geometric shapes
 pub mod shape_modification;
@@ -83,3 +85,6 @@ pub use original_shape::OriginalShape;
 
 #[doc(inline)]
 pub use d_transformation::normalize_rotation;
+
+#[doc(inline)]
+pub use exact_offset::{area_outside, cover_sliver, overlap_area, simple_pieces};

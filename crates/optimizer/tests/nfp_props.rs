@@ -180,6 +180,68 @@ fn p1_soundness_all_candidates_cde_feasible() {
     }
 }
 
+/// P1 over many sizes and separations, on parts with rounded (`min_sep`) corners. Grid rounding in the
+/// union can leave sliver holes deep inside an NFP; their poses must never come out as candidates.
+#[test]
+fn p1_no_sliver_candidates_across_sizes_and_separations() {
+    let mut checked = 0usize;
+    for k in 0..10u32 {
+        let f = 1.0 + 0.117 * Scalar::from(k);
+        let scaled = |outline: Vec<[Scalar; 2]>| -> Vec<[Scalar; 2]> {
+            outline.iter().map(|p| [p[0] * f, p[1] * f]).collect()
+        };
+        let items = [
+            scaled(vec![
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [20.0, 12.0],
+                [12.0, 20.0],
+                [0.0, 20.0],
+            ]),
+            scaled(vec![
+                [0.0, 0.0],
+                [16.0, 0.0],
+                [16.0, 5.0],
+                [5.0, 5.0],
+                [5.0, 14.0],
+                [0.0, 14.0],
+            ]),
+            scaled(rect(13.0, 7.0)),
+        ];
+        for min_sep in [0.1, 0.25, 0.375, 1.0] {
+            let (entities, cont, deg, rad) = import(&items, &rect(150.0, 150.0), min_sep);
+            let cache = NfpCache::build(&entities, &deg, &rad, &cont).unwrap();
+            let mut layout = Layout::new(cont.clone());
+            let mut placed: Vec<PlacedObstacle> = Vec::new();
+            for step in 0..6 {
+                let (t, r) = (step % 3, step % 4);
+                let item = entities[t].as_ref().unwrap();
+                let region = cache.feasible_region(t, r, &placed);
+                let cands = candidates(&region, cache.loss_offsets(t, r), 10);
+                for &(_, x, y) in cands.iter().take(60) {
+                    assert!(
+                        cde_feasible(&layout, item, rad[t][r], unquantize(x), unquantize(y)),
+                        "candidate ({x},{y}) type {t} rot {r} scale {f} min_sep {min_sep} rejected",
+                    );
+                    checked += 1;
+                }
+                let &(_, x, y) = cands.first().expect("room for six parts");
+                layout.place_item(
+                    item,
+                    DTransformation::new(rad[t][r], (unquantize(x), unquantize(y))),
+                );
+                placed.push(PlacedObstacle {
+                    item_id: t,
+                    rot_idx: r,
+                    tx: x,
+                    ty: y,
+                });
+            }
+        }
+    }
+    assert!(checked > 5_000, "only {checked} candidates checked");
+}
+
 /// Exact point-in-shapes test (NonZero irrelevant — canonical shapes are disjoint outer/holes).
 fn point_in_ring(ring: &[IPt], p: IPt) -> bool {
     let n = ring.len();
@@ -323,10 +385,14 @@ fn cardinal_swap_negate_within_one_grid_of_libm() {
 #[test]
 fn input_domain_gate_errors_on_huge_coordinates() {
     // 3e12 units × 2^20 ≈ 2^61.4 grid on the container span — past the 2^61 gate.
-    let big = 3.0e12;
-    let (entities, cont, deg, rad) = import(&[rect(big, big)], &rect(big * 2.0, big * 2.0), 0.0);
-    match NfpCache::build(&entities, &deg, &rad, &cont) {
-        Err(NfpError::InputDomain { .. }) => {}
-        Ok(_) => panic!("expected InputDomain error"),
+    // The larger ones would overflow or saturate the grid itself.
+    for big in [3.0e12, 1.0e13, 1.0e14, 1.0e30] {
+        let (entities, cont, deg, rad) =
+            import(&[rect(big, big)], &rect(big * 2.0, big * 2.0), 0.0);
+        match NfpCache::build(&entities, &deg, &rad, &cont) {
+            Err(NfpError::InputDomain { .. }) => {}
+            Err(NfpError::Cancelled) => panic!("an uncontrolled build cannot be cancelled"),
+            Ok(_) => panic!("expected InputDomain error"),
+        }
     }
 }
