@@ -26,21 +26,6 @@ impl From<(f64, f64)> for Coordinate {
     }
 }
 
-impl From<geo_types::Coord<f64>> for Coordinate {
-    fn from(value: geo_types::Coord<f64>) -> Self {
-        Coordinate(value.x, value.y)
-    }
-}
-
-impl From<Coordinate> for geo_types::Coord<f64> {
-    fn from(value: Coordinate) -> geo_types::Coord<f64> {
-        geo_types::geometry::Coord {
-            x: value.0,
-            y: value.1,
-        }
-    }
-}
-
 impl Add for Coordinate {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {

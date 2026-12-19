@@ -21,7 +21,7 @@ use i_overlay::core::overlay_rule::OverlayRule;
 
 use super::geom::{
     IPt, Ring, area2, canonicalize_shapes, ccw, convex_minkowski, is_convex_ccw, reflect,
-    strip_collinear,
+    strip_collinear, translate,
 };
 
 /// Shapes-with-holes: `[shape][ring]`, ring 0 = outer CCW, rings 1.. = holes CW (canonical form).
@@ -103,7 +103,8 @@ pub fn nfp_union_fill(a_cycles: &[Ring], b_prime: &[IPt]) -> Shapes {
 
 /// NFP of a moving footprint `b_prime` orbiting a SIMPLE (hole-free) obstacle footprint `a`:
 /// convex×convex takes the exact O(n+m) edge-merge (no boolean); anything else takes the
-/// convolution union-fill. Both paths emit canonical shapes.
+/// convolution union-fill, minus the sliver holes its grid rounding leaves ([`overlaps_deeply`]). Both
+/// paths emit canonical shapes.
 #[must_use]
 pub fn nfp_pair(a: &[IPt], b_prime: &[IPt]) -> Shapes {
     let (a_stripped, b_stripped) = (strip_collinear(a), strip_collinear(b_prime));
@@ -115,7 +116,44 @@ pub fn nfp_pair(a: &[IPt], b_prime: &[IPt]) -> Shapes {
         return canonicalize_shapes(vec![vec![sum]]);
     }
     let cycles = vec![a.to_vec()];
-    nfp_union_fill(&cycles, b_prime)
+    let mut nfp = nfp_union_fill(&cycles, b_prime);
+    for shape in &mut nfp {
+        let mut idx = 0;
+        shape.retain(|ring| {
+            idx += 1;
+            idx == 1 || !overlaps_deeply(a, b_prime, ring[0])
+        });
+    }
+    nfp
+}
+
+/// Overlap depth (grid units, over the mover's half perimeter) that rounding alone cannot explain.
+const ROUNDING_DEPTH: i64 = 4;
+
+/// Whether `b_prime` moved to `pose` clearly overlaps `a`, beyond what grid rounding can cause.
+///
+/// The union snaps its intersections to the grid, which can leave sliver holes a few units wide deep
+/// inside the NFP. Their poses are collisions, unlike those of a real hole (a pocket `b_prime` fits
+/// into), where the two outlines at most touch.
+fn overlaps_deeply(a: &[IPt], b_prime: &[IPt], pose: IPt) -> bool {
+    let moved = translate(b_prime, pose.x, pose.y);
+    let mut ov: Overlay<i64> = Overlay::new(a.len() + moved.len());
+    ov.add_contour(a, ShapeType::Subject);
+    ov.add_contour(&moved, ShapeType::Clip);
+    let overlap: i128 = ov
+        .overlay(OverlayRule::Intersect, FillRule::NonZero)
+        .iter()
+        .flatten()
+        .map(|ring| area2(ring))
+        .sum();
+    let extent = |coord: fn(&IPt) -> i64| {
+        let (lo, hi) = b_prime
+            .iter()
+            .map(coord)
+            .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        i128::from(hi - lo)
+    };
+    overlap.abs() > 2 * i128::from(ROUNDING_DEPTH) * (extent(|p| p.x) + extent(|p| p.y))
 }
 
 /// `B ⊕ □E` — the contact-backoff inflation (docs/03 §4), one per (type, rotation).
@@ -159,6 +197,10 @@ pub fn inflate_box(footprint: &[IPt], e: i64) -> Ring {
 pub fn ifp_frame_trick(container: &[IPt], b_prime: &[IPt], margin: i64) -> Shapes {
     use super::geom::{interior_point, point_in_ring, reflect};
 
+    // A container thinner than the grid has no area left on it: nothing fits.
+    let Some(container_ccw) = ccw(container.to_vec()) else {
+        return Vec::new();
+    };
     let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
     for p in container {
         x0 = x0.min(p.x);
@@ -207,7 +249,6 @@ pub fn ifp_frame_trick(container: &[IPt], b_prime: &[IPt], margin: i64) -> Shape
     let sum = union_pieces(&pieces);
     // Classify every hole of the union: keep iff its face is a "B′ fully inside the container"
     // face (probe + b₀ inside the container, tested exactly).
-    let container_ccw = ccw(container.to_vec()).expect("container must have area");
     let b0 = b_prime[0];
     let mut kept: Shapes = Vec::new();
     for shape in &sum {

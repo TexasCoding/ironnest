@@ -15,6 +15,7 @@
 use super::evaluator::SeparationEvaluator;
 use super::search::{SampleConfig, search_placement};
 use super::tracker::CollisionTracker;
+use crate::RunCtx;
 use crate::prng::Prng;
 use ironnest_cde::entities::{Item, Layout, PItemKey};
 use ironnest_geo::Scalar;
@@ -42,6 +43,7 @@ pub fn separate(
     tracker: &mut CollisionTracker,
     prng: &mut Prng,
     cfg: SepConfig,
+    ctx: &RunCtx,
 ) -> bool {
     // Pose-only snapshots: the container never changes during separate, and `Layout::restore`
     // never reloads it — skipping the container clone is byte-identical and much cheaper under Max
@@ -60,7 +62,10 @@ pub fn separate(
         let initial_strike_loss = tracker.total_loss();
 
         while n_no_improve < cfg.iter_no_imprv_limit {
-            move_items(layout, entities, tracker, prng, cfg.sample);
+            move_items(layout, entities, tracker, prng, cfg.sample, ctx);
+            if ctx.ctl.stopped() {
+                return false; // the whole run is discarded; no need to roll back
+            }
             let loss = tracker.total_loss();
 
             if loss == 0.0 {
@@ -107,15 +112,19 @@ fn move_items(
     tracker: &mut CollisionTracker,
     prng: &mut Prng,
     sample: SampleConfig,
+    ctx: &RunCtx,
 ) {
     let mut candidates: Vec<PItemKey> = layout
         .placed_items
         .keys()
-        .filter(|&pk| tracker.loss(pk) > 0.0)
+        .filter(|&pk| !ctx.is_pinned(pk) && tracker.loss(pk) > 0.0)
         .collect();
     prng.shuffle(&mut candidates);
 
     for pk in candidates {
+        if ctx.ctl.stopped() {
+            return;
+        }
         // A previous move this sweep may already have resolved this one.
         if tracker.loss(pk) > 0.0 {
             move_one(layout, entities, tracker, prng, sample, pk);

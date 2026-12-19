@@ -20,10 +20,10 @@ byte-reproducible** — with **our own placement optimizer** on top.
 
 ## Status
 
-**Current release: v0.6.2** (`Cargo.toml` `workspace.package.version`; latest `v*` tag). Published
+**Current release: v0.7.0** (`Cargo.toml` `workspace.package.version`; latest `v*` tag). Published
 on PyPI as `ironnest` (one abi3-py313 wheel per macOS-arm64 / Windows-x64 / linux-x64); the GitHub
 repo `TexasCoding/ironnest` is **public**. **A release = bump the workspace version (+ `Cargo.lock`,
-README Status, this Status) and push a `v*` tag** — `wheels.yml` builds and publishes through PyPI
+README Status, `CHANGELOG.md`, this Status) and push a `v*` tag** — `wheels.yml` builds and publishes through PyPI
 Trusted Publishing (OIDC, no stored token).
 
 Releases (one line each; details in `git log` and docs/02–04):
@@ -41,6 +41,9 @@ Releases (one line each; details in `git log` and docs/02–04):
   remnant densification, `column_weight`; dev-profile opt-level fix (test suite ~12× faster).
 - **v0.6.1** GIL released during `prepare()` · **v0.6.2** Max densify-once multi-start, Fast
   leftover/densify sep budgets under Max, pose-only layout snapshots (docs/04 §4e).
+- **v0.7.0** engine control (issue #6, docs/04 §4f): `CancelToken` / progress / `max_threads`, `fixed` pins,
+  `SeparationEffort::Bounded`, parallel NFP pair table, densify-in-place, `PreparedParts` persistence;
+  `min_sep` offset no longer short or spiked at corners (moves `min_sep > 0` layouts, golden re-blessed).
 
 Defaults (`strategy="sampling"`, `separation_effort="full"`, `column_weight=10`, `restarts=1`) are
 the historical byte-identical path; every knob above is opt-in.
@@ -53,8 +56,8 @@ the historical byte-identical path; every knob above is opt-in.
 - **Phase 3** determinism harness: `golden_dump` bin + `insta` golden + `ci.yml` 3-OS gate.
   **Phase 4** PyO3 wheel via the `crates/ironnest` façade + `crates/py`.
   **Phase 6** interior-void holes (container keep-out zones = "nesting inside parts") + multi-sheet.
-- **Determinism-hardening** (risk #2 resolved): vendored libm-deterministic min-sep offsetter in
-  `crates/geo/src/buffer/`; `geo`/`atomic-polyfill` dropped.
+- **Determinism-hardening** (risk #2 resolved): libm-deterministic min-sep offsetter in
+  `crates/geo/src/buffer/`; `geo`/`atomic-polyfill` dropped (and `geo-types` in v0.7.0).
 - **Optimizer round 3** (docs/02 §11.2): evaluator early-terminate (~13 % faster separation,
   byte-identical) + order diversification (+1 pp on diameter-misleading mixes). **Wall compression
   was measured and reverted** (insertion-driven separation subsumes it — don't re-try).
@@ -105,15 +108,16 @@ way. The verified rules:
   (`crates/geo/src/transformation.rs` `rot_m` still runs `libm::sincos`); the NFP path already
   does exact swap/negate. Any new trig must likewise route through `libm`.
 - **The min-separation offset is deterministic** (was risk #2; resolved 2026-06-21). jagua's
-  `geo-buffer` arc-joins called std `sin`/`cos`; we **vendored** the straight-skeleton offsetter
-  into `crates/geo/src/buffer/` with its `rotate_by` trig on `libm`, reimplementing the two `geo`
-  traits on `geo-types`. A nonzero-`min_sep` case is in the x-platform golden. **Keep the
-  offsetter's trig on `libm`** — never revert to std.
+  `geo-buffer` arc-joins called std `sin`/`cos`; we vendored its corner arithmetic into
+  `crates/geo/src/buffer/` with the trig on `libm`. `offset_shape` checks every outline and falls back
+  to an integer union (`exact_offset.rs`); the straight-skeleton event search is gone (v0.7.0). Both
+  paths are in the x-platform golden. **Keep the offsetter's trig on `libm`** — never revert to std.
 - **No RNG except our own seeded, portable PRNG.** The optimizer **vendors a self-contained PCG64**
   (`crates/optimizer/src/prng.rs`) — no `rand` dep, so the bit-stream is version-independent and
   byte-stable forever. Explicit seed always; no `getrandom`/`rand::random()` fallback, ever.
-- **No threads on any placement-deciding path.** Single canonical worker. **The one sanctioned
-  exception:** `nest_multistart`'s `parallel` feature (on in the wheel) runs the K independent
+- **No threads on any placement-deciding path.** Single canonical worker. **Two sanctioned
+  exceptions:** (a) the NFP pair table (`nfp::build_pairs`, `parallel` feature): pure integer jobs merged
+  into a keyed `BTreeMap`, no PRNG or float, test-locked identical for every thread count; (b) `nest_multistart`'s `parallel` feature (on in the wheel) runs the K independent
   best-of-K starts on `std::thread::scope` threads — each start is the self-contained,
   golden-stable `multistart_start` (own PRNG/`Layout`, no shared state; per-start seed +
   insertion-order policy have a single definition shared with the sequential build), results join
@@ -127,6 +131,8 @@ way. The verified rules:
 - **NFP integer substrate:** i64 coordinates on the 2^20 grid with i128 intermediates — overflow is
   a correctness bug; only `i_overlay`'s integer API (never its float API, never its
   multithreading feature).
+- **Run control never decides a placement** (`control.rs`): a stop is latched and surfaces only as
+  `Cancelled`; progress fires at work boundaries, never on a clock; pins are skipped by every mover.
 - Stamp solution metadata (`time_stamp`) to a constant for reproducible output.
 - **Goldens:** `crates/optimizer/tests/golden.rs` + `tests/snapshots/golden__golden_placements_match_snapshot.snap`
   (dumped by `crates/optimizer/src/bin/golden_dump.rs`). A change that is off by default must leave
@@ -153,12 +159,13 @@ way. The verified rules:
 
 ```text
 crates/geo        ironnest-geo: forked jagua geometry + transforms + fail-fast + shape_modification +
-                  fpa, at f64, + the vendored offsetter (src/buffer/). The geometry LEAF.
+                  fpa, at f64, + the min-sep offset (src/buffer/, part vendored) and its integer-union fallback
+                  (exact_offset.rs). The geometry LEAF.
 crates/cde        ironnest-cde: forked jagua CDE + quadtree + hazards + entities + io + probs/bpp, at
                   f64. Re-exports geo as `geometry` (`pub use ironnest_geo as geometry`).
 crates/optimizer  ironnest-optimizer: OUR deterministic placement search — constructive LBF,
                   sep/ (GLS separation, sparrow's math lifted, MIT — no link), nfp/ (exact-NFP),
-                  prng.rs, multistart; tests/ (golden, nest, nfp_mode, nfp_props); examples/ (benches).
+                  prng.rs, control.rs, prepared_io.rs, multistart; tests/ (golden, control, nest, nfp_mode, nfp_props); examples/ (benches).
 crates/ironnest   ironnest: the stable public Rust API (re-exports nest, nest_multi, *_with_config,
                   *_multistart, prepare/PreparedParts, NestConfig, NestError, PlacementStrategy,
                   SeparationEffort, Placement, …).

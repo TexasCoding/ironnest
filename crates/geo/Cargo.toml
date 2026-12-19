@@ -10,8 +10,8 @@ publish      = false
 [lints]
 workspace = true
 
-# The vendored straight-skeleton offsetter (`src/buffer/`) carries upstream `geo_buffer::`/`geo::`
-# doctests that don't resolve in this crate; the crate has no real doctests of its own, so disable.
+# The vendored `src/buffer/util/` carries upstream `geo_buffer::` doctests that don't resolve in this
+# crate; the crate has no real doctests of its own, so disable.
 [lib]
 doctest = false
 
@@ -24,13 +24,13 @@ log           = "0.4"
 serde         = { version = "1.0", features = ["derive"] }
 float-cmp     = "0.10"
 ndarray       = "0.17"
-# geo-types: just the primitive types (Polygon/LineString/Coord) used by the vendored offsetter in
-# `src/buffer/`. We deliberately do NOT depend on the full `geo` crate (it pulls rstar → heapless →
-# the unmaintained atomic-polyfill); the offsetter's two `geo` traits are reimplemented locally.
-geo-types     = "0.7"
 # num-traits via a direct dep (jagua reached it through `rand_distr::num_traits`; we drop the
 # rand_* name from the geometry leaf — no RNG lives here).
 num-traits    = "0.2"
 # libm: pure-Rust, cross-platform byte-identical transcendentals. Replaces std `sin_cos`/`atan2` on
-# the (non-cardinal) rotation path AND the vendored offsetter's `rotate_by` (src/buffer/util/ray).
+# the (non-cardinal) rotation path AND the offset's rounded corners (src/buffer/).
 libm          = "0.2"
+# i_overlay: integer polygon union for offsets that lose an edge or touch themselves
+# (src/exact_offset.rs).
+# Integer API only; same exact pin as ironnest-optimizer.
+i_overlay     = "=7.0.2"

@@ -1,4 +1,4 @@
-This directory (crates/geo/src/buffer/) is VENDORED third-party code:
+This directory (crates/geo/src/buffer/) is in part VENDORED third-party code:
 
     geo-buffer, version 0.2.0
     https://crates.io/crates/geo-buffer  ·  https://github.com/1011-git/geo-buffer
@@ -7,13 +7,19 @@ This directory (crates/geo/src/buffer/) is VENDORED third-party code:
     http://www.apache.org/licenses/LICENSE-2.0
 
 It is included here under the terms of the Apache License 2.0 (compatible with this
-repository's MPL-2.0). The original algorithm — a straight-skeleton polygon offsetter —
-is unchanged in substance.
+repository's MPL-2.0).
 
 Modifications by the ironnest project (also Apache-2.0 for these files):
+  - Only the corner arithmetic is kept: `util/`, and `offset_corners` in mod.rs, which computes an
+    offset corner as upstream's skeleton did for an original vertex. The straight-skeleton event
+    search, its queues and the public wrappers are removed, and with them the `geo` and `geo-types`
+    dependencies.
   - util/ray/mod.rs `rotate_by`: std `f64::sin`/`f64::cos` → the pure-Rust `libm` crate, so
     the offset is byte-identical across platforms (ironnest's determinism contract).
-  - skeleton/mod.rs: the two `geo`-crate traits used (`Winding`, `Contains`) are reimplemented
-    locally on `geo-types`, removing the dependency on the full `geo` crate (and its transitive
-    `rstar` → `heapless` → `atomic-polyfill`, RUSTSEC-2023-0089).
-  - module wiring (paths, vendored as a private module), and upstream doctests are not run.
+  - mod.rs `ring_corner`: the mitre is scaled relative to the corner instead of through its absolute
+    position, which lost precision far from the origin.
+  - mod.rs `push_circumscribed_arc`: rounded corners are polylines AROUND the arc (segments
+    tangent to it) instead of chords inside it, so an offset is never smaller than the requested
+    distance.
+  - mod.rs `offset_corners` returns `None` when a corner does not fit on its adjacent offset
+    edges (upstream returned a wrong outline).

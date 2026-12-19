@@ -186,14 +186,15 @@ fn intersect_range(a: (Scalar, Scalar), b: (Scalar, Scalar)) -> (Scalar, Scalar)
 
 /// Finds the lowest-(unweighted-)overlap pose for a **not-yet-placed** `item` by sampling
 /// `n_samples` in-bounds poses over the whole container. Used by the insertion driver to seed a new
-/// part (it will usually overlap; the separator then makes room). Returns `None` only if no in-bounds
+/// part (it will usually overlap; the separator then makes room). Returns the pose and its overlap
+/// (which `SeparationEffort::Bounded` ranks leftover types by), or `None` only if no in-bounds
 /// pose exists. Ties keep the first pose found; a zero-overlap (feasible) pose ends the search early.
 pub fn lowest_overlap_pose(
     layout: &Layout,
     item: &Item,
     prng: &mut Prng,
     n_samples: usize,
-) -> Option<DTransformation> {
+) -> Option<(DTransformation, Scalar)> {
     let container_bbox = layout.container.outer_cd.bbox;
     let sampler = UniformBBoxSampler::new(container_bbox, item, container_bbox)?;
     let mut buff = (*item.shape_cd).clone();
@@ -213,7 +214,7 @@ pub fn lowest_overlap_pose(
             break; // a feasible seed — cannot beat zero overlap
         }
     }
-    best.map(|(dt, _)| dt)
+    best
 }
 
 // ---------------------------------------------------------------------------------------------

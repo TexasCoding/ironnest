@@ -125,8 +125,12 @@ impl POINode {
     }
 
     fn split(&self, poly: &SPolygon, poles: &[Circle]) -> Option<[POINode; 4]> {
+        // FORK(ironnest): a box too small to have a middle cannot be split (upstream panicked).
+        let (b, mid) = (&self.bbox, self.bbox.centroid());
+        let splittable = b.x_min < mid.0 && mid.0 < b.x_max && b.y_min < mid.1 && mid.1 < b.y_max;
         match self.level {
             0 => None,
+            _ if !splittable => None,
             _ => Some(
                 self.bbox
                     .quadrants()

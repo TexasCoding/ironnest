@@ -8,6 +8,7 @@
 //! sample budget (never a wall clock), our portable [`Prng`], and a uniform-shrink local refine in
 //! place of `lbf`'s normal-distribution sampler (whose ziggurat would pull in platform `exp`/`ln`).
 
+use crate::control::Ctl;
 use crate::loss::LbfLoss;
 use crate::prng::Prng;
 use ironnest_cde::collision_detection::CDEngine;
@@ -34,6 +35,22 @@ pub fn search(
     prng: &mut Prng,
     budget: u64,
 ) -> Option<DTransformation> {
+    search_ctl(cde, item, rotations_rad, prng, budget, &Ctl::none())
+}
+
+/// Samples between two cancel polls in [`search_ctl`].
+const CANCEL_POLL: u64 = 64;
+
+/// [`search`] under a run control: gives up early (returning `None`) once the run is stopped. The
+/// caller's latched check discards the run, so an early `None` never reaches a layout.
+pub(crate) fn search_ctl(
+    cde: &CDEngine,
+    item: &Item,
+    rotations_rad: &[Scalar],
+    prng: &mut Prng,
+    budget: u64,
+    ctl: &Ctl,
+) -> Option<DTransformation> {
     let surrogate = item.shape_cd.surrogate();
     // A reusable buffer shape we transform per sample; drop its surrogate (we don't need it here).
     let mut buffer = (*item.shape_cd).clone();
@@ -46,7 +63,10 @@ pub fn search(
     let mut sample_bbox = cde.bbox();
 
     // ---- Uniform phase: sample the (shrinking) container bbox, keep the best feasible pose. ----
-    for _ in 0..uni_budget {
+    for i in 0..uni_budget {
+        if i % CANCEL_POLL == 0 && ctl.stopped() {
+            return None;
+        }
         let d_transf = sample_pose(prng, sample_bbox, rotations_rad);
         let transf = d_transf.compose();
         if cde.detect_surrogate_collision(surrogate, &transf, &NoFilter) {
@@ -68,6 +88,9 @@ pub fn search(
     // Start the refine window at a quarter of the item's diameter; decay it linearly to zero.
     let init_half = item.shape_cd.diameter * 0.25;
     for i in 0..ls_budget {
+        if i % CANCEL_POLL == 0 && ctl.stopped() {
+            return None;
+        }
         #[allow(clippy::cast_precision_loss)]
         let progress = i as Scalar / ls_budget.max(1) as Scalar;
         let half = init_half * (1.0 - progress);

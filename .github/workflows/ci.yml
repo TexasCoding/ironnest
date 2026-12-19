@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS-14 = Apple-silicon (arm64); the others are x86-64 — the three shipping targets.
-        os: [macos-14, windows-latest, ubuntu-latest]
+        # macos-26 = Apple-silicon (arm64); the others are x86-64 — the three shipping targets.
+        os: [macos-26, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,8 @@ jobs:
         run: cargo test --workspace --exclude ironnest-py --release --locked
 
       # `--features parallel`: nest_multistart's K constructions run on threads (the wheel's default).
-      # This is the ONLY sanctioned threading and it MUST be byte-identical to sequential — so the
+      # The feature also threads the NFP pair table (tests/control.rs asserts the table is identical for
+      # every thread count). These are the ONLY sanctioned uses of threads and MUST be byte-identical to sequential — so the
       # golden (which includes a K=3 multistart case) re-run under the feature must match the very same
       # committed snapshot on every platform, and the `parallel_multistart_equals_independent_sequential
       # _best` test asserts the threaded reduction equals an independent sequential best-of-K. This is

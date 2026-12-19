@@ -18,8 +18,9 @@
 //! (A future increment can add an overlap-allowing separation pass — sparrow's guided local search —
 //! for the last few percent on tightly-interlocking irregular parts.)
 
+use crate::RunCtx;
 use crate::prng::Prng;
-use crate::search::{feasible_at, search};
+use crate::search::{feasible_at, search_ctl};
 use ironnest_cde::entities::{Item, Layout, PItemKey};
 use ironnest_geo::primitives::SPolygon;
 use ironnest_geo::{DTransformation, Scalar};
@@ -44,9 +45,10 @@ pub fn improve(
     budget: u64,
     rounds: u32,
     placed_per_type: &mut [usize],
+    ctx: &RunCtx,
 ) {
     for _ in 0..rounds {
-        compact(layout, entities);
+        compact(layout, entities, ctx);
         fill_unplaced(
             layout,
             entities,
@@ -56,6 +58,7 @@ pub fn improve(
             prng,
             budget,
             placed_per_type,
+            ctx,
         );
     }
 }
@@ -64,10 +67,16 @@ pub fn improve(
 ///
 /// Remnant goal: pulls a gappy-but-feasible packing toward the low corner so free space consolidates
 /// as a strip at the sheet end. Pure geometry (no PRNG); every re-place is CDE-verified.
-pub(crate) fn compact(layout: &mut Layout, entities: &[Option<Item>]) {
+pub(crate) fn compact(layout: &mut Layout, entities: &[Option<Item>], ctx: &RunCtx) {
     // Snapshot keys: each item is processed once; the slide re-inserts under a fresh key.
     let keys: Vec<PItemKey> = layout.placed_items.keys().collect();
     for pk in keys {
+        if ctx.ctl.stopped() {
+            return;
+        }
+        if ctx.is_pinned(pk) {
+            continue;
+        }
         let pi = layout.placed_items[pk].clone();
         let item = entities[pi.item_id].as_ref().unwrap();
         layout.remove_item(pk);
@@ -164,13 +173,21 @@ fn fill_unplaced(
     prng: &mut Prng,
     budget: u64,
     placed_per_type: &mut [usize],
+    ctx: &RunCtx,
 ) {
     for &item_id in order {
         let Some(item) = entities[item_id].as_ref() else {
             continue;
         };
         while placed_per_type[item_id] < qty[item_id] {
-            match search(layout.cde(), item, &rotations_rad[item_id], prng, budget) {
+            match search_ctl(
+                layout.cde(),
+                item,
+                &rotations_rad[item_id],
+                prng,
+                budget,
+                ctx.ctl,
+            ) {
                 Some(transf) => {
                     place_dropped(layout, item, transf);
                     placed_per_type[item_id] += 1;

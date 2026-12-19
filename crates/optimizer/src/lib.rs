@@ -24,17 +24,21 @@
 )]
 #![allow(clippy::missing_panics_doc, clippy::missing_errors_doc)]
 
+mod control;
 mod improve;
 mod loss;
 /// The exact-NFP construction substrate (feature #4, docs/03). Doc-hidden pub: exposed only so
 /// `tests/nfp_props.rs` can drive it directly; NOT a stable API (the `multistart_start` precedent).
 #[doc(hidden)]
 pub mod nfp;
+mod prepared_io;
 mod prng;
 mod search;
 mod sep;
 
+pub use control::{CancelToken, Phase, Progress, ProgressFn, RunControl};
 pub use ironnest_geo::Scalar;
+pub use prepared_io::HandleError;
 pub use prng::Prng;
 
 /// Number of improvement rounds run after the constructive fill (each round compacts every placed
@@ -45,21 +49,29 @@ const IMPROVE_ROUNDS: u32 = 3;
 /// hazard's footprint (items inflate, container/holes deflate/inflate) is offset by `min_sep/2 + tol`
 /// instead of `min_sep/2` on the high-vertex curved path (the per-shape vertex gate lives in
 /// `ironnest_cde::geometry`'s `DECIMATION_MIN_VERTICES`). So `tol` is the over-reservation margin
-/// that (a) compensates DP's bounded inward deviation and (b) comfortably exceeds the offsetter's
-/// sub-mil polygonal curve deficit (`tol` is ~100× it) — keeping the placed *original* outlines ≥
-/// `min_sep` apart from each other AND from a curved container boundary. `min_sep/16` ≈ 0.023 at the
+/// that compensates DP's bounded inward deviation (the offsetter itself never comes out short) —
+/// keeping the placed *original* outlines ≥ `min_sep` apart from each other AND from a curved container boundary. `min_sep/16` ≈ 0.023 at the
 /// consumer-validated 0.375-in `min_sep` (their validated 0.02-in tol), a negligible density cost
 /// relative to the curved-part speedup.
 const DECIMATION_TOL_FRACTION: Scalar = 1.0 / 16.0;
 
 use std::cmp::Ordering;
 
+use control::Ctl;
 use ironnest_cde::collision_detection::CDEConfig;
-use ironnest_cde::entities::{Container, Item, Layout};
+use ironnest_cde::collision_detection::hazards::filter::NoFilter;
+use ironnest_cde::entities::{Container, Item, Layout, PItemKey};
 use ironnest_cde::geometry::fail_fast::SPSurrogateConfig;
-use ironnest_cde::geometry::primitives::Rect;
+use ironnest_cde::geometry::geo_enums::GeoRelation;
+use ironnest_cde::geometry::geo_traits::{CollidesWith, Transformable, TransformableFrom};
+use ironnest_cde::geometry::primitives::{Point, Rect, SPolygon};
 use ironnest_cde::io::ext_repr::{ExtContainer, ExtItem, ExtQualityZone, ExtSPolygon, ExtShape};
-use ironnest_cde::io::import::Importer;
+use ironnest_cde::io::import::{Importer, import_simple_polygon};
+use ironnest_geo::shape_modification::ShapeModifyMode;
+use ironnest_geo::{
+    DTransformation, OriginalShape, Transformation, area_outside, cover_sliver, overlap_area,
+    simple_pieces,
+};
 
 /// A single resolved placement — the only thing the oracle emits.
 ///
@@ -74,7 +86,8 @@ pub struct Placement {
     pub x: Scalar,
     /// Placement origin Y, in the container's coordinate space.
     pub y: Scalar,
-    /// Rotation in degrees; always a member of the caller's allowed set.
+    /// Rotation in degrees; a member of the caller's allowed set, except for a fixed placement, which
+    /// keeps the angle it was given.
     pub rotation_deg: Scalar,
 }
 
@@ -201,22 +214,32 @@ fn clip_polygon_to_rect(poly: &[[Scalar; 2]], r: Rect) -> Option<Vec<[Scalar; 2]
         }
     };
     let intersect = |a: [Scalar; 2], b: [Scalar; 2], edge: u8| -> [Scalar; 2] {
+        // Measured from the end nearer to the edge: from a far one, rounding would swamp the result.
+        let gap = |p: [Scalar; 2]| match edge {
+            0 => (p[0] - r.x_min).abs(),
+            1 => (p[0] - r.x_max).abs(),
+            2 => (p[1] - r.y_min).abs(),
+            _ => (p[1] - r.y_max).abs(),
+        };
+        let (a, b) = if gap(b) < gap(a) { (b, a) } else { (a, b) };
+        // Never past either end, so that an edge beside `r` stays beside it.
+        let between = |v: Scalar, p: Scalar, q: Scalar| v.max(p.min(q)).min(p.max(q));
         match edge {
             0 => {
                 let t = (r.x_min - a[0]) / (b[0] - a[0]);
-                [r.x_min, a[1] + t * (b[1] - a[1])]
+                [r.x_min, between(a[1] + t * (b[1] - a[1]), a[1], b[1])]
             }
             1 => {
                 let t = (r.x_max - a[0]) / (b[0] - a[0]);
-                [r.x_max, a[1] + t * (b[1] - a[1])]
+                [r.x_max, between(a[1] + t * (b[1] - a[1]), a[1], b[1])]
             }
             2 => {
                 let t = (r.y_min - a[1]) / (b[1] - a[1]);
-                [a[0] + t * (b[0] - a[0]), r.y_min]
+                [between(a[0] + t * (b[0] - a[0]), a[0], b[0]), r.y_min]
             }
             _ => {
                 let t = (r.y_max - a[1]) / (b[1] - a[1]);
-                [a[0] + t * (b[0] - a[0]), r.y_max]
+                [between(a[0] + t * (b[0] - a[0]), a[0], b[0]), r.y_max]
             }
         }
     };
@@ -245,11 +268,9 @@ fn clip_polygon_to_rect(poly: &[[Scalar; 2]], r: Rect) -> Option<Vec<[Scalar; 2]
     (out.len() >= 3).then_some(out)
 }
 
-/// Imports the container with `holes` as quality-0 keep-out zones, **clipping each hole to the
-/// quadtree root** so an out-of-bounds hole cannot trip the CDE's constrict invariant. Returns `None`
-/// if the container — or any in-bounds hole — is malformed (⇒ the caller places nothing). In-bounds
-/// holes pass through unchanged (so the determinism golden is untouched); an enclosing hole clips to
-/// a full-sheet keep-out (⇒ nothing fits); an entirely-outside hole is dropped (unreachable space).
+/// Imports the container with `holes` as quality-0 keep-out zones. Returns `None` if the container or a
+/// hole is malformed, or if a hole with its clearance covers the whole sheet (⇒ the caller places
+/// nothing). A hole that cannot affect any part is dropped. See [`hole_zone`].
 fn import_container_with_holes(
     importer: &Importer,
     container: &[[Scalar; 2]],
@@ -266,23 +287,17 @@ fn import_container_with_holes(
     }
 
     let root = bare.base_cde.bbox();
-    let zones: Vec<ExtQualityZone> = holes
-        .iter()
-        .filter_map(|hole| {
-            let in_bounds = hole.iter().all(|p| {
-                p[0] >= root.x_min && p[0] <= root.x_max && p[1] >= root.y_min && p[1] <= root.y_max
-            });
-            let shape = if in_bounds {
-                ext_spolygon(hole)
-            } else {
-                ext_spolygon(&clip_polygon_to_rect(hole, root)?)
-            };
-            Some(ExtQualityZone {
-                quality: 0,
-                shape: ExtShape::SimplePolygon(shape),
-            })
-        })
-        .collect();
+    let mut zones = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let shapes = match hole_zone(importer, hole, root) {
+            HoleZone::KeepOut(shapes) => shapes,
+            HoleZone::CoversSheet | HoleZone::Malformed => return None,
+        };
+        zones.extend(shapes.into_iter().map(|shape| ExtQualityZone {
+            quality: 0,
+            shape: ExtShape::SimplePolygon(shape),
+        }));
+    }
 
     let ext = ExtContainer {
         id: 0,
@@ -290,6 +305,149 @@ fn import_container_with_holes(
         zones,
     };
     importer.import_container(&ext).ok()
+}
+
+/// How far outside the sheet a slanted edge of a hole may reach, in sizes of `root` (2^22). Beyond that the
+/// rounding of its own coordinates is no longer negligible next to the sheet (over 1e-9 of it), so the
+/// keep-out could not be cut accurately.
+const HOLE_REACH_MAX: Scalar = 4_194_304.0;
+
+/// What a hole means for a sheet whose footprint lies in `root`, the square around its bounding box.
+enum HoleZone {
+    /// The outlines to import; none if the hole is out of reach.
+    KeepOut(Vec<ExtSPolygon>),
+    CoversSheet,
+    Malformed,
+}
+
+/// Whether cutting `hole` at `clip` would misplace its outline: a slanted cut is only as exact as the
+/// coordinates it starts from. One along an axis always is exact.
+fn cut_is_inexact(hole: &[[Scalar; 2]], clip: Rect) -> bool {
+    let reach = HOLE_REACH_MAX * (clip.width() + clip.height());
+    let far = |p: [Scalar; 2]| {
+        p[0] < clip.x_min - reach
+            || p[0] > clip.x_max + reach
+            || p[1] < clip.y_min - reach
+            || p[1] > clip.y_max + reach
+    };
+    (0..hole.len()).any(|i| {
+        let (a, b) = (hole[i], hole[(i + 1) % hole.len()]);
+        #[allow(clippy::float_cmp)] // exactly axis-parallel
+        let slanted = a[0] != b[0] && a[1] != b[1];
+        let beside = |axis: usize, lo: Scalar, hi: Scalar| {
+            (a[axis] < lo && b[axis] < lo) || (a[axis] > hi && b[axis] > hi)
+        };
+        // Wholly on one side of the rectangle it is cut away, wherever it runs.
+        let cut_away = beside(0, clip.x_min, clip.x_max) || beside(1, clip.y_min, clip.y_max);
+        slanted && !cut_away && (far(a) || far(b))
+    })
+}
+
+/// Prepares one hole for import. The CDE requires a keep-out's footprint outline to cross `root`.
+///
+/// Without a separation the footprint is the hole itself, so a hole that sticks out is clipped to
+/// `root`. With one, the importer grows the hole by its clearance, so a hole beside `root`, in the strip
+/// along the sheet's edge, still reaches into it: what counts is the footprint.
+fn hole_zone(importer: &Importer, hole: &[[Scalar; 2]], root: Rect) -> HoleZone {
+    if hole.iter().flatten().any(|v| v.is_nan()) {
+        // Comparisons with NaN are false, so the cut below would quietly drop the vertex.
+        return HoleZone::Malformed;
+    }
+    let within = |r: Rect| {
+        hole.iter()
+            .all(|p| p[0] >= r.x_min && p[0] <= r.x_max && p[1] >= r.y_min && p[1] <= r.y_max)
+    };
+    let min_sep = 2.0 * importer.shape_modify_config.offset.unwrap_or(0.0);
+
+    // The usual case: a hole inside `root` that is too narrow to cover it once grown.
+    let (x_min, x_max) = hole
+        .iter()
+        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[0]), hi.max(p[0]))
+        });
+    let narrow = x_max - x_min + 2.0 * min_sep < root.width();
+    if within(root) && (min_sep == 0.0 || narrow) {
+        return HoleZone::KeepOut(vec![ext_spolygon(hole)]);
+    }
+
+    // Beyond twice the separation nothing of a hole matters, and cutting there keeps huge holes small.
+    let Ok(clip) = Rect::try_new(
+        root.x_min - 2.0 * min_sep,
+        root.y_min - 2.0 * min_sep,
+        root.x_max + 2.0 * min_sep,
+        root.y_max + 2.0 * min_sep,
+    ) else {
+        return HoleZone::Malformed;
+    };
+    let footprint = |shape: &ExtSPolygon| {
+        OriginalShape {
+            shape: import_simple_polygon(shape).ok()?,
+            pre_transform: DTransformation::empty(),
+            modify_mode: ShapeModifyMode::Inflate,
+            modify_config: importer.shape_modify_config,
+        }
+        .convert_to_internal()
+        .ok()
+    };
+    let with_footprint = |outline: &[[Scalar; 2]]| {
+        let shape = ext_spolygon(outline);
+        footprint(&shape).map(|fp| (shape, fp))
+    };
+    // Wholly on one side of it: out of reach, however far.
+    if hole.iter().all(|p| p[0] < clip.x_min)
+        || hole.iter().all(|p| p[0] > clip.x_max)
+        || hole.iter().all(|p| p[1] < clip.y_min)
+        || hole.iter().all(|p| p[1] > clip.y_max)
+    {
+        return HoleZone::KeepOut(vec![]);
+    }
+    if cut_is_inexact(hole, clip) {
+        return HoleZone::Malformed;
+    }
+    let parts = if within(clip) {
+        with_footprint(hole).map(|part| vec![part])
+    } else {
+        let Some(cut) = clip_polygon_to_rect(hole, clip) else {
+            return HoleZone::KeepOut(vec![]);
+        };
+        with_footprint(&cut).map(|part| vec![part]).or_else(|| {
+            // Cutting can leave a concave hole touching itself along the cut, or next to nothing.
+            let pts: Vec<Point> = cut.iter().map(|p| Point(p[0], p[1])).collect();
+            simple_pieces(&pts)
+                .iter()
+                .map(|piece| {
+                    let plain =
+                        |ring: &[Point]| ring.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>();
+                    with_footprint(&plain(piece))
+                        .or_else(|| with_footprint(&plain(&cover_sliver(piece)?)))
+                })
+                .collect()
+        })
+    };
+    let Some(parts) = parts else {
+        return HoleZone::Malformed;
+    };
+    if min_sep == 0.0 {
+        return HoleZone::KeepOut(parts.into_iter().map(|(shape, _)| shape).collect());
+    }
+
+    let usable = [
+        Point(root.x_min, root.y_min),
+        Point(root.x_max, root.y_min),
+        Point(root.x_max, root.y_max),
+        Point(root.x_min, root.y_max),
+    ];
+    // Nothing beyond rounding counts as nothing, however large the sheet is next to the hole.
+    let mut shapes = Vec::with_capacity(parts.len());
+    for (shape, footprint) in parts {
+        if area_outside(&usable, &footprint.vertices) <= 0.0 {
+            return HoleZone::CoversSheet;
+        }
+        if overlap_area(&footprint.vertices, &usable) > 0.0 {
+            shapes.push(shape);
+        }
+    }
+    HoleZone::KeepOut(shapes)
 }
 
 /// Nests `items` (each with a demand `qty`) into a single irregular `container` with optional
@@ -300,8 +458,11 @@ fn import_container_with_holes(
 /// * `container` — the container boundary outline.
 /// * `holes` — keep-out polygons inside the container that no part may overlap (interior voids,
 ///   sheet defects, or — to "nest inside a part" — the solid region of an already-placed part,
-///   leaving its void nestable). Empty ⇒ no holes. Imported as quality-0 zones.
+///   leaving its void nestable). Empty ⇒ no holes. Imported as quality-0 zones. A malformed one makes the
+///   sheet unusable (nothing is placed); so does one that overlaps the sheet with a slanted edge
+///   reaching millions of sheet sizes out, where its position cannot be computed accurately.
 /// * `min_sep` — minimum separation between any two parts (and part↔boundary↔hole); `0.0` to disable.
+///   The true distance between the outlines is never smaller, up to floating-point rounding.
 /// * `rotations_deg` — allowed discrete orientations in degrees (e.g. `[0.0, 90.0, 180.0, 270.0]`),
 ///   applied to **every** item; empty ⇒ no rotation. For a distinct set per item type use
 ///   [`nest_per_item`].
@@ -356,7 +517,7 @@ pub fn nest_per_item(
     seed: u64,
     budget: u64,
 ) -> NestSolution {
-    nest_core(
+    nest_multistart_per_item(
         items,
         qty,
         container,
@@ -365,7 +526,7 @@ pub fn nest_per_item(
         rotations_deg,
         seed,
         budget,
-        InsertionOrder::Canonical,
+        1,
     )
 }
 
@@ -419,9 +580,8 @@ fn start_order_policy(k: u64, starts: u64) -> InsertionOrder {
 
 /// One multi-start start, exactly as [`nest_multistart_per_item`] runs it: seed
 /// `seed.wrapping_add(k)` plus the per-`(k, starts)` insertion-order policy
-/// ([`start_order_policy`]). The single source of truth for the start wiring — both `run_starts`
-/// builds call this, which is what makes the sequential and parallel builds byte-identical by
-/// construction.
+/// ([`start_order_policy`]). The wiring has one definition, `Run::start`, which the sequential and
+/// parallel builds both call, so they are byte-identical by construction.
 ///
 /// Hidden from docs: public only so the integration tests can reconstruct the engine's exact
 /// per-start behaviour; NOT a stable API.
@@ -440,27 +600,17 @@ pub fn multistart_start(
     k: u64,
     starts: u64,
 ) -> NestSolution {
-    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
-        return NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        };
-    };
-    // Public reconstruct helper — area-only score is fine (callers that care about remnant use
-    // nest_with_config / multi-start entry points that thread original-outline areas).
-    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
-    multistart_start_imported(
-        &problem,
+    multistart_start_scored(
+        items,
         qty,
+        container,
+        holes,
+        min_sep,
+        rotations_deg,
         seed,
         budget,
         k,
         starts,
-        PlacementStrategy::Sampling,
-        None,
-        SeparationEffort::Full,
-        nfp::DEFAULT_COLUMN_WEIGHT,
-        &areas,
     )
     .0
 }
@@ -484,7 +634,14 @@ pub fn multistart_start_scored(
     k: u64,
     starts: u64,
 ) -> (NestSolution, (Scalar, Scalar, Scalar)) {
-    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
+    let Some(problem) = import_problem(
+        items,
+        container,
+        holes,
+        min_sep,
+        rotations_deg,
+        &Ctl::none(),
+    ) else {
         return (
             NestSolution {
                 placements: vec![],
@@ -494,51 +651,25 @@ pub fn multistart_start_scored(
         );
     };
     let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
-    let (sol, score) = multistart_start_imported(
-        &problem,
+    let ctl = Ctl::none();
+    let run = Run {
+        problem: &problem,
         qty,
         seed,
         budget,
-        k,
-        starts,
-        PlacementStrategy::Sampling,
-        None,
-        SeparationEffort::Full,
-        nfp::DEFAULT_COLUMN_WEIGHT,
-        &areas,
-    );
-    (sol, (score.placed_area, score.used_x_max, score.used_y_max))
-}
-
-/// [`multistart_start`] over an already-imported [`Problem`] — the form `run_starts` uses so the K
-/// starts share ONE import (the N1a hoist). Import is a pure function, so this is byte-identical
-/// to `multistart_start`'s own import for the same raw inputs; the per-start seed and order-policy
-/// wiring still has exactly one definition (here).
-#[allow(clippy::too_many_arguments)]
-fn multistart_start_imported(
-    problem: &Problem,
-    qty: &[usize],
-    seed: u64,
-    budget: u64,
-    k: u64,
-    starts: u64,
-    strategy: PlacementStrategy,
-    nfp_cache: Option<&nfp::NfpCache>,
-    effort: SeparationEffort,
-    column_weight: u32,
-    areas: &[Scalar],
-) -> (NestSolution, NestScore) {
-    nest_core_imported(
-        problem,
-        qty,
-        seed.wrapping_add(k),
-        budget,
-        start_order_policy(k, starts),
-        strategy,
-        nfp_cache,
-        effort,
-        column_weight,
-        areas,
+        starts: usize::try_from(starts).expect("start count fits usize"),
+        areas: &areas,
+        strategy: PlacementStrategy::Sampling,
+        nfp_cache: None,
+        effort: SeparationEffort::Full,
+        column_weight: nfp::DEFAULT_COLUMN_WEIGHT,
+        ctl: &ctl,
+    };
+    let state = run.start(k);
+    let score = NestScore::from_layout(&state.layout, &areas);
+    (
+        run.solution(&state),
+        (score.placed_area, score.used_x_max, score.used_y_max),
     )
 }
 
@@ -546,7 +677,7 @@ fn multistart_start_imported(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlacementStrategy {
     /// The shipped sampling pipeline (uniform sampling + bottom-left slide + improvement rounds).
-    /// The default — byte-identical to every pre-NFP release.
+    /// The default — byte-identical to every pre-NFP release at `min_sep = 0` (0.7.0 moved the rest).
     #[default]
     Sampling,
     /// Exact-NFP constructive placement (docs/03): feasible region = IFP ∖ ⋃NFP in scaled integer
@@ -563,7 +694,7 @@ pub enum PlacementStrategy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SeparationEffort {
     /// The shipped behavior: attempt every unplaced part at the full separator budget. **The default —
-    /// byte-identical to every prior release** (the committed cross-platform golden runs this).
+    /// byte-identical to every prior release** at `min_sep = 0`; 0.7.0 moved the rest (the committed cross-platform golden runs this).
     #[default]
     Full,
     /// Prune provably-hopeless separation attempts by an **area-conservation** necessary condition: if
@@ -581,11 +712,19 @@ pub enum SeparationEffort {
     ///
     /// **Multi-start policy (densify-once):** with `restarts > 1`, all K starts explore at Fast
     /// leftover cost (construction + Fast leftover sep + post-sep NFP refill, **no densify**);
-    /// `NestScore` keep-best picks the winner; **only that start** is re-run with densify. Avoids
+    /// `NestScore` keep-best picks the winner; **only that start** is densified, in place. Avoids
     /// K independent densify loops and the Full leftover tax under Max (docs/04 §4e).
     /// `restarts == 1` densifies that single start after a Fast leftover pass.
     Max,
+    /// A bounded leftover tail (issue #6 P3): a per-insert budget below `Fast`, stopping after
+    /// `max_failed_inserts` failed inserts per start on each sheet. Leftover types are tried most-promising first
+    /// (lowest sampled overlap relative to their area), not largest first, so small parts are not
+    /// starved. `0` skips the tail: construction and refill only. Placement-changing; opt-in.
+    Bounded { max_failed_inserts: u32 },
 }
+
+/// Suggested [`SeparationEffort::Bounded`] cap (the wheel's default for `"bounded"`).
+pub const DEFAULT_MAX_FAILED_INSERTS: u32 = 1;
 
 /// Configuration for [`nest_with_config`] — the consolidation point for run knobs (docs/03 §7).
 /// All fields carry their [`nest`] / [`nest_multistart`] meanings.
@@ -633,6 +772,10 @@ pub const DENSITY_COLUMN_WEIGHT: u32 = 3;
 pub enum NestError {
     /// The NFP integer domain gate: worst-case scaled boolean-op coordinate too large.
     NfpInputDomain { worst_case_grid: i64 },
+    /// The run was stopped through its [`RunControl`]; no layout is returned.
+    Cancelled,
+    /// A fixed placement is unusable (unknown item, over demand, out of bounds, overlapping, …).
+    InvalidFixed { index: usize, reason: &'static str },
 }
 
 impl std::fmt::Display for NestError {
@@ -643,6 +786,10 @@ impl std::fmt::Display for NestError {
                 "NFP input domain exceeded (worst-case scaled coordinate {worst_case_grid}); \
                  shrink the problem coordinates or use PlacementStrategy::Sampling"
             ),
+            NestError::Cancelled => f.write_str("nest cancelled"),
+            NestError::InvalidFixed { index, reason } => {
+                write!(f, "fixed[{index}] {reason}")
+            }
         }
     }
 }
@@ -655,6 +802,7 @@ impl From<nfp::NfpError> for NestError {
             nfp::NfpError::InputDomain { worst_case_grid } => {
                 NestError::NfpInputDomain { worst_case_grid }
             }
+            nfp::NfpError::Cancelled => NestError::Cancelled,
         }
     }
 }
@@ -678,6 +826,38 @@ pub fn nest_with_config(
     rotations_deg: &[Vec<Scalar>],
     config: &NestConfig,
 ) -> Result<NestSolution, NestError> {
+    nest_controlled(
+        items,
+        qty,
+        container,
+        holes,
+        rotations_deg,
+        config,
+        &[],
+        RunControl::default(),
+    )
+}
+
+/// [`nest_with_config`] with pinned parts and a [`RunControl`].
+///
+/// `fixed` parts are placed first, exactly as given, and never move. They count toward `qty`, are
+/// echoed bit-for-bit at the head of `placements`, may use any finite angle, and act as obstacles
+/// (with `min_sep`) for everything else.
+///
+/// # Errors
+/// As [`nest_with_config`], plus [`NestError::Cancelled`] when `control` stopped the run (never a
+/// partial layout) and [`NestError::InvalidFixed`] for an unusable pin.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_controlled(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    rotations_deg: &[Vec<Scalar>],
+    config: &NestConfig,
+    fixed: &[Placement],
+    control: RunControl,
+) -> Result<NestSolution, NestError> {
     assert_eq!(
         items.len(),
         qty.len(),
@@ -688,39 +868,52 @@ pub fn nest_with_config(
         rotations_deg.len(),
         "items and per-item rotations must be the same length"
     );
-    let starts = config.restarts.max(1);
+    let ctl = Ctl::new(control);
+    if ctl.stopped() {
+        return Err(NestError::Cancelled);
+    }
     let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
 
-    let Some(problem) = import_problem(items, container, holes, config.min_sep, rotations_deg)
+    let Some(mut problem) =
+        import_problem(items, container, holes, config.min_sep, rotations_deg, &ctl)
     else {
-        return Ok(NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        });
+        return unusable_container(qty, fixed, &ctl);
     };
+    problem.pins = resolve_pins(&problem, qty, fixed, &ctl)?;
     // The NFP cache: built ONCE per call, before the starts fork; shared read-only (docs/03 §6).
     let cache = match config.strategy {
         PlacementStrategy::Sampling => None,
-        PlacementStrategy::Nfp => Some(nfp::NfpCache::build(
-            &problem.entities,
-            &problem.rotations_deg,
-            &problem.rotations_rad,
-            &problem.container,
-        )?),
+        PlacementStrategy::Nfp => {
+            let parts = nfp::PartsGeometry::build_ctl(
+                &problem.entities,
+                &problem.rotations_deg,
+                &problem.rotations_rad,
+                None,
+                &ctl,
+            )?;
+            Some(nfp::NfpCache::assemble(
+                std::sync::Arc::new(parts),
+                &problem.container,
+                &problem.off_set_pin_rings(),
+                &ctl,
+            )?)
+        }
     };
 
-    Ok(reduce_starts(
-        &problem,
+    Run {
+        problem: &problem,
         qty,
-        config.seed,
-        config.budget,
-        starts,
-        &areas,
-        config.strategy,
-        cache.as_ref(),
-        config.separation_effort,
-        config.column_weight,
-    ))
+        seed: config.seed,
+        budget: config.budget,
+        starts: config.restarts.max(1),
+        areas: &areas,
+        strategy: config.strategy,
+        nfp_cache: cache.as_ref(),
+        effort: config.separation_effort,
+        column_weight: config.column_weight,
+        ctl: &ctl,
+    }
+    .best()
 }
 
 /// Multi-sheet nest with an explicit [`NestConfig`] (the [`nest_multi_multistart_per_item`]
@@ -741,6 +934,33 @@ pub fn nest_multi_with_config(
     rotations_deg: &[Vec<Scalar>],
     config: &NestConfig,
 ) -> Result<MultiSheetSolution, NestError> {
+    nest_multi_controlled(
+        items,
+        qty,
+        sheets,
+        rotations_deg,
+        config,
+        RunControl::default(),
+    )
+}
+
+/// [`nest_multi_with_config`] under a [`RunControl`].
+///
+/// # Errors
+/// As [`nest_multi_with_config`], plus [`NestError::Cancelled`] when `control` stopped the run
+/// (finished sheets are discarded too).
+pub fn nest_multi_controlled(
+    items: &[Vec<[Scalar; 2]>],
+    qty: &[usize],
+    sheets: &[Sheet],
+    rotations_deg: &[Vec<Scalar>],
+    config: &NestConfig,
+    control: RunControl,
+) -> Result<MultiSheetSolution, NestError> {
+    let ctl = Ctl::new(control);
+    if ctl.stopped() {
+        return Err(NestError::Cancelled);
+    }
     assert_eq!(
         items.len(),
         qty.len(),
@@ -759,6 +979,9 @@ pub fn nest_multi_with_config(
     let mut per_sheet = Vec::with_capacity(sheets.len());
 
     for (i, sheet) in sheets.iter().enumerate() {
+        if ctl.stopped() {
+            return Err(NestError::Cancelled);
+        }
         // Same per-sheet seed derivation as `nest_multi_multistart_per_item`.
         let sheet_seed = config.seed.wrapping_add(i as u64);
         let Some(problem) = import_problem(
@@ -767,6 +990,7 @@ pub fn nest_multi_with_config(
             &sheet.holes,
             config.min_sep,
             rotations_deg,
+            &ctl,
         ) else {
             // Malformed sheet: nothing places on it; demand spills forward (the existing multi
             // semantics — a malformed container yields an all-unplaced sheet).
@@ -781,30 +1005,34 @@ pub fn nest_multi_with_config(
                 let p = if let Some(p) = &parts {
                     p.clone()
                 } else {
-                    let built = std::sync::Arc::new(nfp::PartsGeometry::build(
+                    let built = std::sync::Arc::new(nfp::PartsGeometry::build_ctl(
                         &problem.entities,
                         &problem.rotations_deg,
                         &problem.rotations_rad,
+                        None,
+                        &ctl,
                     )?);
                     parts = Some(built.clone());
                     built
                 };
-                Some(nfp::NfpCache::assemble(p, &problem.container)?)
+                Some(nfp::NfpCache::assemble(p, &problem.container, &[], &ctl)?)
             }
         };
 
-        let sol = reduce_starts(
-            &problem,
-            &remaining,
-            sheet_seed,
-            config.budget,
+        let sol = Run {
+            problem: &problem,
+            qty: &remaining,
+            seed: sheet_seed,
+            budget: config.budget,
             starts,
-            &areas,
-            config.strategy,
-            cache.as_ref(),
-            config.separation_effort,
-            config.column_weight,
-        );
+            areas: &areas,
+            strategy: config.strategy,
+            nfp_cache: cache.as_ref(),
+            effort: config.separation_effort,
+            column_weight: config.column_weight,
+            ctl: &ctl,
+        }
+        .best()?;
 
         for p in &sol.placements {
             remaining[p.item] -= 1;
@@ -815,6 +1043,9 @@ pub fn nest_multi_with_config(
         }
     }
 
+    if ctl.stopped() {
+        return Err(NestError::Cancelled);
+    }
     per_sheet.resize_with(sheets.len(), Vec::new);
     let unplaced = remaining
         .iter()
@@ -842,6 +1073,8 @@ pub fn nest_multi_with_config(
 /// `Item`/`PartsGeometry` are `Send + Sync`, so a `&PreparedParts` shares across the sanctioned
 /// multi-start threads exactly like `&Problem`.
 pub struct PreparedParts {
+    /// The caller's outlines, kept so the handle can be serialized and re-imported.
+    items: Vec<Vec<[Scalar; 2]>>,
     entities: Vec<Option<Item>>,
     rotations_deg: Vec<Vec<Scalar>>,
     rotations_rad: Vec<Vec<Scalar>>,
@@ -871,6 +1104,45 @@ pub fn prepare(
     min_sep: Scalar,
     strategy: PlacementStrategy,
 ) -> Result<PreparedParts, NestError> {
+    prepare_controlled(
+        items,
+        rotations_deg,
+        min_sep,
+        strategy,
+        RunControl::default(),
+    )
+}
+
+/// [`prepare`] under a [`RunControl`].
+///
+/// # Errors
+/// As [`prepare`], plus [`NestError::Cancelled`] when `control` stopped the build.
+pub fn prepare_controlled(
+    items: &[Vec<[Scalar; 2]>],
+    rotations_deg: &[Vec<Scalar>],
+    min_sep: Scalar,
+    strategy: PlacementStrategy,
+    control: RunControl,
+) -> Result<PreparedParts, NestError> {
+    prepare_inner(
+        items,
+        rotations_deg,
+        min_sep,
+        strategy,
+        None,
+        &Ctl::new(control),
+    )
+}
+
+/// The one build path behind [`prepare`] and [`PreparedParts::from_bytes`] (which supplies `pairs`).
+fn prepare_inner(
+    items: &[Vec<[Scalar; 2]>],
+    rotations_deg: &[Vec<Scalar>],
+    min_sep: Scalar,
+    strategy: PlacementStrategy,
+    pairs: Option<nfp::PairTable>,
+    ctl: &Ctl,
+) -> Result<PreparedParts, NestError> {
     assert_eq!(
         items.len(),
         rotations_deg.len(),
@@ -878,17 +1150,23 @@ pub fn prepare(
     );
     let importer = make_importer(min_sep);
     let (rotations_deg_per_item, rotations_rad) = normalize_rotations(rotations_deg);
-    let entities = import_entities(&importer, items, &rotations_deg_per_item);
+    let entities = import_entities(&importer, items, &rotations_deg_per_item, ctl);
     let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
     let parts = match strategy {
         PlacementStrategy::Sampling => None,
-        PlacementStrategy::Nfp => Some(std::sync::Arc::new(nfp::PartsGeometry::build(
+        PlacementStrategy::Nfp => Some(std::sync::Arc::new(nfp::PartsGeometry::build_ctl(
             &entities,
             &rotations_deg_per_item,
             &rotations_rad,
+            pairs,
+            ctl,
         )?)),
     };
+    if ctl.stopped() {
+        return Err(NestError::Cancelled);
+    }
     Ok(PreparedParts {
+        items: items.to_vec(),
         entities,
         rotations_deg: rotations_deg_per_item,
         rotations_rad,
@@ -947,12 +1225,49 @@ pub fn nest_with_prepared_weighted(
     separation_effort: SeparationEffort,
     column_weight: u32,
 ) -> Result<NestSolution, NestError> {
+    nest_prepared_controlled(
+        prepared,
+        qty,
+        container,
+        holes,
+        seed,
+        budget,
+        restarts,
+        separation_effort,
+        column_weight,
+        &[],
+        RunControl::default(),
+    )
+}
+
+/// [`nest_with_prepared_weighted`] with pinned parts and a [`RunControl`] (both as in
+/// [`nest_controlled`]).
+///
+/// # Errors
+/// As [`nest_controlled`].
+#[allow(clippy::too_many_arguments)]
+pub fn nest_prepared_controlled(
+    prepared: &PreparedParts,
+    qty: &[usize],
+    container: &[[Scalar; 2]],
+    holes: &[Vec<[Scalar; 2]>],
+    seed: u64,
+    budget: u64,
+    restarts: usize,
+    separation_effort: SeparationEffort,
+    column_weight: u32,
+    fixed: &[Placement],
+    control: RunControl,
+) -> Result<NestSolution, NestError> {
     assert_eq!(
         prepared.entities.len(),
         qty.len(),
         "prepared item count and qty must be the same length"
     );
-    let starts = restarts.max(1);
+    let ctl = Ctl::new(control);
+    if ctl.stopped() {
+        return Err(NestError::Cancelled);
+    }
 
     // Import ONLY the container (with holes), with an importer configured identically to the one that
     // imported the parts — a pure function of `(container, holes, min_sep)`, so it matches what
@@ -961,16 +1276,13 @@ pub fn nest_with_prepared_weighted(
     let container_outline = container.to_vec();
     let holes_vec = holes.to_vec();
     let Some(container) = import_container_with_holes(&importer, container, holes) else {
-        return Ok(NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        });
+        return unusable_container(qty, fixed, &ctl);
     };
 
     // Rebuild the `Problem` view over the shared entities. The clone is Arc-cheap (Item wraps
     // `Arc<SPolygon>`) and runs ONCE per container, not per start — negligible against the O(P²) table
     // it lets us skip.
-    let problem = Problem {
+    let mut problem = Problem {
         entities: prepared.entities.clone(),
         container,
         rotations_deg: prepared.rotations_deg.clone(),
@@ -978,7 +1290,9 @@ pub fn nest_with_prepared_weighted(
         container_outline,
         holes: holes_vec,
         min_sep: prepared.min_sep,
+        pins: vec![],
     };
+    problem.pins = resolve_pins(&problem, qty, fixed, &ctl)?;
 
     // Reassemble only this container's IFPs over the shared parts (the per-sheet step
     // `nest_multi_with_config` already does — here across calls).
@@ -990,21 +1304,25 @@ pub fn nest_with_prepared_weighted(
                 .clone()
                 .expect("NFP-prepared parts always carry PartsGeometry"),
             &problem.container,
+            &problem.off_set_pin_rings(),
+            &ctl,
         )?),
     };
 
-    Ok(reduce_starts(
-        &problem,
+    Run {
+        problem: &problem,
         qty,
         seed,
         budget,
-        starts,
-        &prepared.areas,
-        prepared.strategy,
-        cache.as_ref(),
-        separation_effort,
+        starts: restarts.max(1),
+        areas: &prepared.areas,
+        strategy: prepared.strategy,
+        nfp_cache: cache.as_ref(),
+        effort: separation_effort,
         column_weight,
-    ))
+        ctl: &ctl,
+    }
+    .best()
 }
 
 /// The imported, placement-ready problem (the N1a import hoist — docs/03 §6): items, container,
@@ -1025,6 +1343,190 @@ struct Problem {
     container_outline: Vec<[Scalar; 2]>,
     holes: Vec<Vec<[Scalar; 2]>>,
     min_sep: Scalar,
+    /// Validated fixed placements, in caller order.
+    pins: Vec<Pin>,
+}
+
+/// A validated fixed placement: the caller's exact values plus the engine pose they resolve to.
+struct Pin {
+    given: Placement,
+    pose: DTransformation,
+    /// `pose` in matrix form; exact (zero trig) for cardinal angles.
+    transf: Transformation,
+}
+
+impl Problem {
+    /// Posed CD footprints, on the NFP grid, of the pins whose angle is not in their item's allowed
+    /// set and so has no entry in the pair table.
+    fn off_set_pin_rings(&self) -> Vec<nfp::geom::Ring> {
+        #[allow(clippy::float_cmp)] // exact identity with an allowed angle
+        let off_set = |pin: &&Pin| {
+            !self.rotations_rad[pin.given.item]
+                .iter()
+                .any(|&v| v == pin.pose.rotation())
+        };
+        self.pins
+            .iter()
+            .filter(off_set)
+            .map(|pin| {
+                let item = self.entities[pin.given.item]
+                    .as_ref()
+                    .expect("pinned types are imported");
+                let mut shape = (*item.shape_cd).clone();
+                shape.transform_from(&item.shape_cd, &pin.transf);
+                shape
+                    .vertices
+                    .iter()
+                    .map(|p| {
+                        nfp::geom::IPt::new(nfp::geom::quantize(p.0), nfp::geom::quantize(p.1))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The result for a container that failed to import: nothing placed, unless the caller pinned parts
+/// onto it, which cannot be honoured silently.
+fn unusable_container(
+    qty: &[usize],
+    fixed: &[Placement],
+    ctl: &Ctl,
+) -> Result<NestSolution, NestError> {
+    if ctl.stopped() {
+        Err(NestError::Cancelled)
+    } else if fixed.is_empty() {
+        Ok(NestSolution {
+            placements: vec![],
+            unplaced: all_unplaced(qty),
+        })
+    } else {
+        Err(NestError::InvalidFixed {
+            index: 0,
+            reason: "cannot be placed: the container or a hole is malformed",
+        })
+    }
+}
+
+/// Resolves and validates `fixed` against the empty container. The CDE is the arbiter, with the same
+/// `min_sep`-inflated footprints as every other placement.
+fn resolve_pins(
+    problem: &Problem,
+    qty: &[usize],
+    fixed: &[Placement],
+    ctl: &Ctl,
+) -> Result<Vec<Pin>, NestError> {
+    if ctl.stopped() {
+        // Also guards a stopped import, which leaves items missing: never report those as bad pins.
+        return Err(NestError::Cancelled);
+    }
+    let mut pins = Vec::with_capacity(fixed.len());
+    if fixed.is_empty() {
+        return Ok(pins);
+    }
+    let mut layout = Layout::new(problem.container.clone());
+    let mut used = vec![0usize; qty.len()];
+    for (index, &given) in fixed.iter().enumerate() {
+        if ctl.stopped() {
+            return Err(NestError::Cancelled);
+        }
+        let fail = |reason| Err(NestError::InvalidFixed { index, reason });
+        if given.item >= qty.len() {
+            return fail("names an unknown item index");
+        }
+        if !(given.x.is_finite() && given.y.is_finite() && given.rotation_deg.is_finite()) {
+            return fail("has a non-finite coordinate or rotation");
+        }
+        used[given.item] += 1;
+        if used[given.item] > qty[given.item] {
+            return fail("exceeds the item's qty (fixed parts count toward qty)");
+        }
+        let Some(item) = problem.entities[given.item].as_ref() else {
+            return fail("refers to an item whose outline is malformed");
+        };
+        // Reuse the exact allowed-set radians when the angle came from a previous solution (whose
+        // degrees were round-tripped): that is how the pin is recognised as an allowed rotation and
+        // finds its pair-table entries. The footprint then equals the original placement's, up to
+        // rounding for cardinal angles (exact here, libm there).
+        let degrees = reduced(given.rotation_deg);
+        #[allow(clippy::float_cmp)] // exact identity with an allowed angle
+        let theta = problem.rotations_deg[given.item]
+            .iter()
+            .zip(&problem.rotations_rad[given.item])
+            .find(|&(&deg, &rad)| deg == degrees || rad.to_degrees() == degrees)
+            .map_or_else(|| degrees.to_radians(), |(_, &rad)| rad);
+        // Inverse of `search::original_to_placed`: fold the centroid offset back in.
+        let (px, py) = item.shape_orig.pre_transform.translation();
+        let mut c = Point(-px, -py);
+        // Cardinal pins use the exact matrix: the footprint is exactly the echoed pose. Pins never go
+        // through the sampled path, whose libm rotation the golden depends on.
+        let exact = Transformation::from_cardinal_degrees(degrees);
+        c.transform(
+            exact
+                .as_ref()
+                .unwrap_or(&Transformation::from_rotation(theta)),
+        );
+        let pose = DTransformation::new(theta, (given.x + c.0, given.y + c.1));
+        let transf = exact.map_or_else(
+            || pose.compose(),
+            |rotation| rotation.translate(pose.translation()),
+        );
+
+        // Distance check first: far enough out, translation rounds all vertices together and the
+        // polygon degenerates. Rotation is about the centroid, so nothing reaches past `diameter`.
+        let (root, reach) = (layout.cde().bbox(), item.shape_cd.diameter);
+        let (tx, ty) = pose.translation();
+        if tx < root.x_min - reach
+            || tx > root.x_max + reach
+            || ty < root.y_min - reach
+            || ty > root.y_max + reach
+        {
+            return fail("lies outside the container");
+        }
+
+        let mut shape = (*item.shape_cd).clone();
+        shape.transform_from(&item.shape_cd, &transf);
+        if layout.cde().bbox().relation_to(shape.bbox) != GeoRelation::Surrounding {
+            return fail("lies outside the container");
+        }
+        if layout.cde().detect_poly_collision(&shape, &NoFilter)
+            || overlaps_unseen(&shape, &layout, &problem.container)
+        {
+            return fail(
+                "collides with the container boundary, a hole or another fixed part (within min_sep)",
+            );
+        }
+        layout.place_item_with(item, pose, &transf);
+        pins.push(Pin {
+            given,
+            pose,
+            transf,
+        });
+    }
+    Ok(pins)
+}
+
+/// Whether `shape` overlaps a placed footprint or a hole, or sticks out of the sheet, by area.
+///
+/// The CDE compares edges, and parallel ones never count as crossing. Two equal parts shifted along a
+/// tilted edge meet only where corners touch edges, and rounding can make it miss every one of those.
+/// Callers lay out such rows by hand, so pins get this second check.
+fn overlaps_unseen(shape: &SPolygon, layout: &Layout, container: &Container) -> bool {
+    // What rounding of the given poses can cause, relative to the smaller of the two outlines.
+    let tol = |other: Rect| {
+        let size = |b: Rect| b.width() + b.height();
+        1e-9 * size(shape.bbox).min(size(other)).powi(2)
+    };
+    let overlaps = |other: &SPolygon| {
+        shape.bbox.collides_with(&other.bbox)
+            && overlap_area(&shape.vertices, &other.vertices) > tol(other.bbox)
+    };
+    let holes = container.quality_zones.iter().flatten();
+    layout.placed_items.values().any(|pi| overlaps(&pi.shape))
+        || holes
+            .flat_map(|zone| &zone.shapes_cd)
+            .any(|hole| overlaps(hole))
+        || area_outside(&shape.vertices, &container.outer_cd.vertices) > tol(shape.bbox)
 }
 
 /// The [`Importer`] configured for `min_sep` (default CDE config + auto collision-footprint
@@ -1045,13 +1547,30 @@ fn make_importer(min_sep: Scalar) -> Importer {
     importer
 }
 
+/// Takes the full turns off a huge angle, which is exact in degrees. In radians its rounding would be a
+/// visible rotation. Below 2^20 degrees that rounding is under 1e-11, and the angle is kept for the sake
+/// of byte-identical output.
+fn reduced(degrees: Scalar) -> Scalar {
+    if degrees.abs() < 1_048_576.0 {
+        degrees
+    } else {
+        degrees % 360.0
+    }
+}
+
 /// Normalizes per-item rotations into `(degrees, radians)`: an empty set for an item ⇒ `{0}` (no
 /// rotation), applied independently per item type. Degrees drive the importer metadata / exact-
 /// cardinal path, radians the sampler and libm path.
 fn normalize_rotations(rotations_deg: &[Vec<Scalar>]) -> (Vec<Vec<Scalar>>, Vec<Vec<Scalar>>) {
     let deg: Vec<Vec<Scalar>> = rotations_deg
         .iter()
-        .map(|r| if r.is_empty() { vec![0.0] } else { r.clone() })
+        .map(|r| {
+            if r.is_empty() {
+                vec![0.0]
+            } else {
+                r.iter().copied().map(reduced).collect()
+            }
+        })
         .collect();
     let rad: Vec<Vec<Scalar>> = deg
         .iter()
@@ -1072,9 +1591,15 @@ fn import_entities(
     importer: &Importer,
     items: &[Vec<[Scalar; 2]>],
     rotations_deg_per_item: &[Vec<Scalar>],
+    ctl: &Ctl,
 ) -> Vec<Option<Item>> {
     let mut entities: Vec<Option<Item>> = Vec::with_capacity(items.len());
     for (i, outline) in items.iter().enumerate() {
+        if ctl.stopped() {
+            // Callers re-check the latch before using the result; just skip the expensive surrogates.
+            entities.resize_with(items.len(), || None);
+            break;
+        }
         let ext_item = ExtItem {
             id: i as u64,
             allowed_orientations: Some(rotations_deg_per_item[i].clone()),
@@ -1096,13 +1621,14 @@ fn import_problem(
     holes: &[Vec<[Scalar; 2]>],
     min_sep: Scalar,
     rotations_deg: &[Vec<Scalar>],
+    ctl: &Ctl,
 ) -> Option<Problem> {
     let importer = make_importer(min_sep);
     let (rotations_deg_per_item, rotations_rad) = normalize_rotations(rotations_deg);
     let container_outline = container.to_vec();
     let holes_vec = holes.to_vec();
     let container = import_container_with_holes(&importer, container, holes)?;
-    let entities = import_entities(&importer, items, &rotations_deg_per_item);
+    let entities = import_entities(&importer, items, &rotations_deg_per_item, ctl);
     Some(Problem {
         entities,
         container,
@@ -1111,279 +1637,382 @@ fn import_problem(
         container_outline,
         holes: holes_vec,
         min_sep,
+        pins: vec![],
     })
 }
 
-/// The full nest pipeline behind [`nest`] / [`nest_per_item`] / the multi-start drivers.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-fn nest_core(
-    items: &[Vec<[Scalar; 2]>],
-    qty: &[usize],
-    container: &[[Scalar; 2]],
-    holes: &[Vec<[Scalar; 2]>],
-    min_sep: Scalar,
-    rotations_deg: &[Vec<Scalar>],
-    seed: u64,
-    budget: u64,
-    insertion_order: InsertionOrder,
-) -> NestSolution {
-    assert_eq!(
-        items.len(),
-        qty.len(),
-        "items and qty must be the same length"
-    );
-    assert_eq!(
-        items.len(),
-        rotations_deg.len(),
-        "items and per-item rotations must be the same length"
-    );
-
-    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
-        return NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        };
-    };
-    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
-    nest_core_imported(
-        &problem,
-        qty,
-        seed,
-        budget,
-        insertion_order,
-        PlacementStrategy::Sampling,
-        None,
-        SeparationEffort::Full,
-        nfp::DEFAULT_COLUMN_WEIGHT,
-        &areas,
-    )
-    .0
+/// Per-start context threaded through every placement stage: the run control and the keys of the
+/// pinned parts, which no stage may move.
+pub(crate) struct RunCtx<'a> {
+    pub ctl: &'a Ctl<'a>,
+    pub pinned: &'a [PItemKey],
 }
 
-/// The placement pipeline over an already-imported [`Problem`] — one multi-start start's worth of
-/// work. Byte-identical to the pre-hoist `nest_core` for the same inputs (Sampling strategy).
-/// Under [`PlacementStrategy::Nfp`] the constructive phase is the NFP placer (docs/03 §5) over the
-/// shared prebuilt `nfp_cache`; the separation tail runs unchanged in both modes.
-///
-/// Returns the solution plus a [`NestScore`] (placed area + packing far-edge) so multi-start can
-/// keep the layout that leaves the largest end-of-sheet remnant.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn nest_core_imported(
-    problem: &Problem,
-    qty: &[usize],
+impl RunCtx<'_> {
+    pub fn is_pinned(&self, pk: PItemKey) -> bool {
+        self.pinned.contains(&pk)
+    }
+}
+
+/// One single-container run: everything the starts share, read-only. No interior mutability except
+/// the [`Ctl`] atomics, which cannot influence a placement.
+struct Run<'a> {
+    problem: &'a Problem,
+    qty: &'a [usize],
     seed: u64,
     budget: u64,
-    insertion_order: InsertionOrder,
+    /// Best-of-K start count, >= 1.
+    starts: usize,
+    /// Original-outline areas, for the keep-best score.
+    areas: &'a [Scalar],
     strategy: PlacementStrategy,
-    nfp_cache: Option<&nfp::NfpCache>,
+    nfp_cache: Option<&'a nfp::NfpCache>,
     effort: SeparationEffort,
     column_weight: u32,
-    areas: &[Scalar],
-) -> (NestSolution, NestScore) {
-    let Problem {
-        entities,
-        container,
-        rotations_deg: _,
-        rotations_rad: rotations_rad_per_item,
-        ..
-    } = problem;
-    let items_len = entities.len();
+    ctl: &'a Ctl<'a>,
+}
 
-    let mut layout = Layout::new(container.clone());
-    let mut prng = Prng::seed_from_u64(seed);
+/// The complete live state of one start, so the winner can be densified in place (issue #6 P6.1)
+/// instead of being re-run from scratch.
+struct StartState {
+    layout: Layout,
+    prng: Prng,
+    order: Vec<usize>,
+    placed_per_type: Vec<usize>,
+    pinned: Vec<PItemKey>,
+}
 
-    // Placement order: largest items first (descending CD-shape diameter); stable on ties. Under
-    // `Jittered` the diameters are first scaled by seeded per-type noise factors — drawn here,
-    // BEFORE any placement sampling, in ascending-id order (a fixed draw order is part of the
-    // determinism contract). `Canonical` draws nothing, so the single-start PRNG stream (and the
-    // existing goldens) are untouched.
-    let sort_keys: Vec<Scalar> = entities
-        .iter()
-        .map(|e| {
-            e.as_ref().map_or(0.0, |item| {
-                let d = item.shape_cd.diameter;
-                match insertion_order {
-                    InsertionOrder::Canonical => d,
-                    InsertionOrder::Jittered => {
-                        d * prng.range(1.0 - ORDER_JITTER, 1.0 + ORDER_JITTER)
-                    }
+/// What a finished start leaves behind for the keep-best reduction.
+enum Kept {
+    Done(NestSolution),
+    Live(Box<StartState>),
+}
+
+impl Run<'_> {
+    /// Runs every start, keeps the best by the remnant-first [`NestScore`] (earliest *k* on a tie),
+    /// and under [`SeparationEffort::Max`] densifies **only** the winner, continuing from its live
+    /// layout and PRNG. Every stage before densify is the same for `Fast` and `Max`, so this is
+    /// byte-identical to re-running the winning start under `Max`, without paying for it twice.
+    ///
+    /// With the `parallel` feature the starts run on scoped threads (at most `max_threads`). Each is
+    /// self-contained (own PRNG and `Layout`, shared state immutable), results come back in *k* order
+    /// and the reduction runs after all joins, so scheduling cannot matter. This and the NFP pair
+    /// table are the only sanctioned uses of threads; never inside a placement search.
+    fn best(&self) -> Result<NestSolution, NestError> {
+        if self.ctl.stopped() {
+            return Err(NestError::Cancelled);
+        }
+        self.ctl.begin_starts(self.starts);
+        // `None` = stopped: queued starts are never claimed and nothing more is scored.
+        let start = |k: usize| {
+            if self.ctl.stopped() {
+                return None;
+            }
+            let state = self.start(k as u64);
+            if self.ctl.stopped() {
+                return None;
+            }
+            self.ctl.finish_start();
+            self.ctl.report(
+                Phase::Separate,
+                state.layout.placed_items.len(),
+                self.demand(),
+            );
+            let score = NestScore::from_layout(&state.layout, self.areas);
+            // Only densify needs a live layout; the other tiers keep just the placements.
+            let kept = if self.effort == SeparationEffort::Max {
+                Kept::Live(Box::new(state))
+            } else {
+                Kept::Done(self.solution(&state))
+            };
+            Some((score, kept))
+        };
+        let runs = control::run_indexed(
+            self.starts,
+            self.ctl.workers(self.starts, self.starts),
+            start,
+        )
+        .ok_or(NestError::Cancelled)?;
+        // After every join, in k order; a strict improvement is required, so the earliest k wins a tie.
+        let (_, winner) = runs
+            .into_iter()
+            .reduce(|best, next| {
+                if next.0.better_than(best.0) {
+                    next
+                } else {
+                    best
                 }
             })
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..items_len).filter(|&i| entities[i].is_some()).collect();
-    // Descending; `total_cmp` is a deterministic total order (keys are finite for valid polygons)
-    // and the stable sort keeps ascending-id order on exact ties.
-    order.sort_by(|&a, &b| sort_keys[b].total_cmp(&sort_keys[a]));
-
-    let mut placed_per_type = vec![0usize; items_len];
-    match strategy {
-        PlacementStrategy::Sampling => {
-            constructive_fill(
-                &mut layout,
-                entities,
-                &order,
-                qty,
-                rotations_rad_per_item,
-                &mut prng,
-                budget,
-                &mut placed_per_type,
-            );
-
-            // Improvement: compact placed items toward the bottom-left, then fill freed space.
-            // Fixed number of rounds (no wall clock); deterministic via the same seeded PRNG stream.
-            improve::improve(
-                &mut layout,
-                entities,
-                &order,
-                qty,
-                rotations_rad_per_item,
-                &mut prng,
-                budget,
-                IMPROVE_ROUNDS,
-                &mut placed_per_type,
-            );
+            .expect("the start count is at least 1");
+        let solution = match winner {
+            Kept::Done(solution) => solution,
+            Kept::Live(mut state) => {
+                self.densify(&mut state);
+                self.solution(&state)
+            }
+        };
+        // The latch: any stage that broke early did so because the run is stopped, so this check is
+        // what guarantees a partial layout is never returned.
+        if self.ctl.stopped() {
+            return Err(NestError::Cancelled);
         }
-        PlacementStrategy::Nfp => {
-            let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
-            let mut placed_obs: Vec<nfp::PlacedObstacle> = Vec::new();
-            let mut stats = nfp::place::NfpPlaceStats::default();
-            // Construction + exactly ONE refill pass (docs/03 §5.3): the slide compaction is
-            // skipped (it would smear the □E backoff), so a second identical pass — which can
-            // exploit space opened by later types' fallback placements — is all a refill can do.
-            for _ in 0..2 {
-                nfp::place::place_pass(
+        Ok(solution)
+    }
+
+    fn demand(&self) -> usize {
+        self.qty.iter().sum()
+    }
+
+    /// Start `k`: seed `seed.wrapping_add(k)` plus the per-`(k, starts)` insertion-order policy
+    /// ([`start_order_policy`]), run through construction, the leftover separation tail and the
+    /// post-separation NFP refill. The single definition of the per-start wiring.
+    #[allow(clippy::too_many_lines)] // one linear pipeline; splitting would obscure the draw order
+    fn start(&self, k: u64) -> StartState {
+        let Problem {
+            entities,
+            container,
+            rotations_rad,
+            ..
+        } = self.problem;
+        let qty = self.qty;
+        let insertion_order = start_order_policy(k, self.starts as u64);
+
+        let mut layout = Layout::new(container.clone());
+        let mut prng = Prng::seed_from_u64(self.seed.wrapping_add(k));
+        let mut placed_per_type = vec![0usize; entities.len()];
+
+        // Pins first: they are never removed, so they keep the leading slots (and emit first).
+        let pinned: Vec<PItemKey> = self
+            .problem
+            .pins
+            .iter()
+            .map(|pin| {
+                let item = entities[pin.given.item]
+                    .as_ref()
+                    .expect("pinned types are imported");
+                placed_per_type[pin.given.item] += 1;
+                layout.place_item_with(item, pin.pose, &pin.transf)
+            })
+            .collect();
+        let ctx = RunCtx {
+            ctl: self.ctl,
+            pinned: &pinned,
+        };
+        self.ctl
+            .report(Phase::Construct, layout.placed_items.len(), self.demand());
+
+        // Placement order: largest items first (descending CD-shape diameter); stable on ties. Under
+        // `Jittered` the diameters are first scaled by seeded per-type noise factors — drawn here,
+        // BEFORE any placement sampling, in ascending-id order (a fixed draw order is part of the
+        // determinism contract). `Canonical` draws nothing, so the single-start PRNG stream (and the
+        // existing goldens) are untouched.
+        let sort_keys: Vec<Scalar> = entities
+            .iter()
+            .map(|e| {
+                e.as_ref().map_or(0.0, |item| {
+                    let d = item.shape_cd.diameter;
+                    match insertion_order {
+                        InsertionOrder::Canonical => d,
+                        InsertionOrder::Jittered => {
+                            d * prng.range(1.0 - ORDER_JITTER, 1.0 + ORDER_JITTER)
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..entities.len())
+            .filter(|&i| entities[i].is_some())
+            .collect();
+        // Descending; `total_cmp` is a deterministic total order (keys are finite for valid polygons)
+        // and the stable sort keeps ascending-id order on exact ties.
+        order.sort_by(|&a, &b| sort_keys[b].total_cmp(&sort_keys[a]));
+
+        match self.strategy {
+            PlacementStrategy::Sampling => {
+                constructive_fill(
                     &mut layout,
                     entities,
                     &order,
                     qty,
-                    rotations_rad_per_item,
-                    cache,
+                    rotations_rad,
                     &mut prng,
-                    budget,
-                    &mut placed_obs,
+                    self.budget,
                     &mut placed_per_type,
-                    &mut stats,
-                    column_weight,
+                    &ctx,
+                );
+
+                // Improvement: compact placed items toward the bottom-left, then fill freed space.
+                // Fixed number of rounds (no wall clock); deterministic via the same PRNG stream.
+                improve::improve(
+                    &mut layout,
+                    entities,
+                    &order,
+                    qty,
+                    rotations_rad,
+                    &mut prng,
+                    self.budget,
+                    IMPROVE_ROUNDS,
+                    &mut placed_per_type,
+                    &ctx,
                 );
             }
-            // Belt-and-braces (docs/03 §9.2): an NFP construction can never leave an infeasible
-            // layout — every pose passed the CDE arbiter.
-            debug_assert!(
-                layout.is_feasible(),
-                "NFP construction left an infeasible layout"
-            );
-            // NOTE: a post-NFP `improve::compact` (BL slide) was measured and REJECTED for the
-            // default path (2026-07-10): it regressed over-subscribed util (86.6 → 85.8 % on the
-            // sector corpus) by rearranging a feasible construction into a worse basin for the sep
-            // tail. Remnant consolidation of already-feasible layouts is `SeparationEffort::Max`
-            // (densify) + multi-start remnant-first keep-best — not a free compact.
+            PlacementStrategy::Nfp => {
+                let mut placed_obs =
+                    nfp::place::obstacles_from_layout(&layout, rotations_rad, &ctx);
+                // Construction + exactly ONE refill pass (docs/03 §5.3): the slide compaction is
+                // skipped (it would smear the □E backoff), so a second identical pass — which can
+                // exploit space opened by later types' fallback placements — is all a refill can do.
+                for _ in 0..2 {
+                    self.nfp_pass(
+                        &mut layout,
+                        &order,
+                        &mut prng,
+                        &mut placed_obs,
+                        &mut placed_per_type,
+                        &ctx,
+                    );
+                }
+                // Belt-and-braces (docs/03 §9.2): an NFP construction can never leave an infeasible
+                // layout — every pose passed the CDE arbiter.
+                debug_assert!(
+                    layout.is_feasible(),
+                    "NFP construction left an infeasible layout"
+                );
+                // NOTE: a post-NFP `improve::compact` (BL slide) was measured and REJECTED for the
+                // default path (2026-07-10): it regressed over-subscribed util (86.6 → 85.8 % on the
+                // sector corpus) by rearranging a feasible construction into a worse basin for the
+                // sep tail. Remnant consolidation of already-feasible layouts is
+                // `SeparationEffort::Max` (densify) + multi-start remnant-first keep-best.
+            }
+        }
+
+        // Separation search (Phase 2b): for any still-unplaced part, allow overlap then shove
+        // neighbours apart (sparrow GLS) to discover interlocking arrangements greedy construction
+        // cannot reach. A no-op when everything already placed, so dense rectangular cases pay nothing.
+        //
+        // Max uses the **Fast leftover budget** here (area-skip + reduced sep), then densifies.
+        // Full leftover under Max was the 97 s over-sub tax with almost no densify benefit — densify
+        // only rearranges already-placed parts (docs/04 §4e).
+        let leftover_effort = match self.effort {
+            SeparationEffort::Max => SeparationEffort::Fast,
+            other => other,
+        };
+        sep::run_separation(
+            &mut layout,
+            entities,
+            &order,
+            qty,
+            &mut prng,
+            &mut placed_per_type,
+            leftover_effort,
+            self.effort != SeparationEffort::Max,
+            &ctx,
+        );
+
+        // Post-separation NFP refill (docs/03 §13 Q5 — the GO density lever): separation can open
+        // contacts / free pockets by rearranging neighbours.
+        self.nfp_refill(&mut layout, &order, &mut prng, &mut placed_per_type, &ctx);
+
+        StartState {
+            layout,
+            prng,
+            order,
+            placed_per_type,
+            pinned,
         }
     }
 
-    // Separation search (Phase 2b): for any still-unplaced part, allow overlap then shove neighbours
-    // apart (sparrow GLS) to discover interlocking arrangements greedy construction cannot reach. A
-    // no-op when everything already placed, so the dense rectangular cases pay nothing.
-    //
-    // Max uses the **Fast leftover budget** here (area-skip + reduced sep), then densifies below.
-    // Full leftover under Max was the 97 s over-sub tax with almost no densify benefit — densify
-    // only rearranges already-placed parts (docs/04 §4e). Placement-changing vs old Max leftover.
-    let leftover_effort = match effort {
-        SeparationEffort::Max => SeparationEffort::Fast,
-        other => other,
-    };
-    sep::run_separation(
-        &mut layout,
-        entities,
-        &order,
-        qty,
-        &mut prng,
-        &mut placed_per_type,
-        leftover_effort,
-    );
-
-    // Post-separation NFP refill (docs/03 §13 Q5 — the GO density lever): separation can open
-    // contacts / free pockets by rearranging neighbours. Rebuild the integer obstacle list from the
-    // live layout and run one more NFP place_pass for still-unplaced demand. Cheap (region walk only
-    // for unplaced types) and placement-changing only when it actually seats more parts.
-    if strategy == PlacementStrategy::Nfp {
-        let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
-        let mut placed_obs = nfp::place::obstacles_from_layout(&layout, rotations_rad_per_item);
-        let mut stats = nfp::place::NfpPlaceStats::default();
+    fn nfp_pass(
+        &self,
+        layout: &mut Layout,
+        order: &[usize],
+        prng: &mut Prng,
+        placed_obs: &mut Vec<nfp::PlacedObstacle>,
+        placed_per_type: &mut [usize],
+        ctx: &RunCtx,
+    ) {
         nfp::place::place_pass(
-            &mut layout,
-            entities,
-            &order,
-            qty,
-            rotations_rad_per_item,
-            cache,
-            &mut prng,
-            budget,
-            &mut placed_obs,
-            &mut placed_per_type,
-            &mut stats,
-            column_weight,
+            layout,
+            &self.problem.entities,
+            order,
+            self.qty,
+            &self.problem.rotations_rad,
+            self.nfp_cache
+                .expect("NFP strategy requires a prebuilt cache"),
+            prng,
+            self.budget,
+            placed_obs,
+            placed_per_type,
+            &mut nfp::place::NfpPlaceStats::default(),
+            self.column_weight,
+            ctx,
         );
     }
 
-    // Densification (`SeparationEffort::Max`, docs/04 Tier D): a REVISED compaction. An earlier
-    // wall-squeeze keep-out was reverted (docs/02 §11.2, zero gain on rect/brick/pentagon/mixed) —
-    // but it was measured on rotation-invariant / no-slack cases. This version shrinks the actual
-    // container and re-separates the WHOLE layout (moving already-placed parts, which the leftover
-    // separator never touches), then refills — the mechanism a human uses to close gaps between
-    // irregular parts. Opt-in and rearranges a feasible layout, so it is placement-changing.
-    if effort == SeparationEffort::Max {
+    /// Rebuilds the integer obstacle list from the live layout and runs one more NFP pass for
+    /// still-unplaced demand. A no-op under `Sampling`; placement-changing only when it seats more.
+    fn nfp_refill(
+        &self,
+        layout: &mut Layout,
+        order: &[usize],
+        prng: &mut Prng,
+        placed_per_type: &mut [usize],
+        ctx: &RunCtx,
+    ) {
+        // A stopped run may hold an overlapping mid-separation layout; leave it alone.
+        if self.strategy == PlacementStrategy::Nfp && !self.ctl.stopped() {
+            let mut placed_obs =
+                nfp::place::obstacles_from_layout(layout, &self.problem.rotations_rad, ctx);
+            self.nfp_pass(layout, order, prng, &mut placed_obs, placed_per_type, ctx);
+        }
+    }
+
+    /// Densification (`SeparationEffort::Max`, docs/04 Tier D): shrink the actual container and
+    /// re-separate the WHOLE layout (moving already-placed parts, which the leftover separator never
+    /// touches), then refill the free space it opens on the real sheet.
+    fn densify(&self, state: &mut StartState) {
+        let StartState {
+            layout,
+            prng,
+            order,
+            placed_per_type,
+            pinned,
+        } = state;
+        let ctx = RunCtx {
+            ctl: self.ctl,
+            pinned,
+        };
         densify(
-            &mut layout,
-            problem,
-            entities,
-            &order,
-            qty,
-            &mut prng,
-            &mut placed_per_type,
+            layout,
+            self.problem,
+            &self.problem.entities,
+            order,
+            self.qty,
+            prng,
+            placed_per_type,
+            self.strategy == PlacementStrategy::Nfp,
+            &ctx,
         );
-        // After densify free-space opens on the real sheet — one more NFP refill if applicable.
-        if strategy == PlacementStrategy::Nfp {
-            let cache = nfp_cache.expect("NFP strategy requires a prebuilt cache");
-            let mut placed_obs = nfp::place::obstacles_from_layout(&layout, rotations_rad_per_item);
-            let mut stats = nfp::place::NfpPlaceStats::default();
-            nfp::place::place_pass(
-                &mut layout,
-                entities,
-                &order,
-                qty,
-                rotations_rad_per_item,
-                cache,
-                &mut prng,
-                budget,
-                &mut placed_obs,
-                &mut placed_per_type,
-                &mut stats,
-                column_weight,
-            );
-        }
+        self.nfp_refill(layout, order, prng, placed_per_type, &ctx);
     }
 
-    // Score BEFORE extract — CD footprints give the true packing far-edge (remnant metric).
-    let score = NestScore::from_layout(&layout, areas);
-
-    let placements = extract_placements(&layout, entities);
-
-    let mut unplaced = vec![];
-    for (i, (&want, &got)) in qty.iter().zip(&placed_per_type).enumerate() {
-        for _ in got..want {
-            unplaced.push(i);
-        }
-    }
-
-    (
+    fn solution(&self, state: &StartState) -> NestSolution {
         NestSolution {
-            placements,
-            unplaced,
-        },
-        score,
-    )
+            placements: extract_placements(
+                &state.layout,
+                &self.problem.entities,
+                &self.problem.pins,
+                &state.pinned,
+            ),
+            unplaced: self
+                .qty
+                .iter()
+                .zip(&state.placed_per_type)
+                .enumerate()
+                .flat_map(|(i, (&want, &got))| std::iter::repeat_n(i, want.saturating_sub(got)))
+                .collect(),
+        }
+    }
 }
 
 /// Densification steps: how many times the used span is shrunk (compounding [`DENSIFY_SHRINK`]). The
@@ -1414,6 +2043,11 @@ const DENSIFY_PLATEAU: u32 = 5;
 /// [`sep::run_separation`] never touches (it only shoves neighbours of an overlapping seed). Cost is
 /// high (a full separation per shrink step), which is why it is gated behind the opt-in `Max` tier.
 /// Placement-changing: it deliberately rearranges a feasible layout.
+///
+/// `draws_after` states that a stage which may still consume the PRNG follows (the NFP refill). A
+/// shrink step that provably cannot separate (footprints larger than the shrunk sheet) ends the loop
+/// exactly as its failure would, but without the draws, so it is skipped only when no later draw can
+/// depend on them (issue #6 P6.2).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn densify(
     layout: &mut Layout,
@@ -1423,6 +2057,8 @@ fn densify(
     qty: &[usize],
     prng: &mut Prng,
     placed_per_type: &mut [usize],
+    draws_after: bool,
+    ctx: &RunCtx,
 ) {
     if layout.placed_items.is_empty() {
         return;
@@ -1439,7 +2075,19 @@ fn densify(
     let slack_x = 1.0 - (ux.1 - ux.0) / (bbox.x_max - bbox.x_min).max(f64::MIN_POSITIVE);
     let slack_y = 1.0 - (uy.1 - uy.0) / (bbox.y_max - bbox.y_min).max(f64::MIN_POSITIVE);
     let shrink_x = slack_x >= slack_y;
-    let (ax, ay) = (bbox.x_min, bbox.y_min); // anchor = the low corner
+    // Anchor = the low corner. `bbox` is the boundary already deflated by `min_sep / 2`, so scaling the
+    // raw outline about it creeps the low edge inward a little each step. Movable parts just follow,
+    // but a pin sitting flush in the corner cannot, so with pins the raw corner is the anchor.
+    let (ax, ay) = if problem.pins.is_empty() {
+        (bbox.x_min, bbox.y_min)
+    } else {
+        problem
+            .container_outline
+            .iter()
+            .fold((bbox.x_min, bbox.y_min), |(x, y), p| {
+                (x.min(p[0]), y.min(p[1]))
+            })
+    };
 
     // Scales the raw outline + holes toward the anchor by `factor` (∈ (0,1]) along the chosen axis
     // only.
@@ -1453,11 +2101,16 @@ fn densify(
         };
         (
             problem.container_outline.iter().map(s).collect(),
-            problem
-                .holes
-                .iter()
-                .map(|h| h.iter().map(s).collect())
-                .collect(),
+            // With pins the holes stay put too: a scaled hole could slide onto a part that cannot move.
+            if problem.pins.is_empty() {
+                problem
+                    .holes
+                    .iter()
+                    .map(|h| h.iter().map(s).collect())
+                    .collect()
+            } else {
+                problem.holes.clone()
+            },
         )
     };
 
@@ -1477,17 +2130,25 @@ fn densify(
     // Shrink RELATIVE TO THE USED SPAN, not the whole sheet: `base` is the scale factor that
     // reproduces the current used extent along the compaction axis, so the first step already lands
     // just inside it (immediate pressure) instead of wasting steps crossing the empty remnant.
-    let (anchor, sheet_span) = if shrink_x {
-        (ax, bbox.x_max - ax)
+    // `inset` (zero without pins) shifts the far edges back to raw-outline coordinates.
+    let (anchor, sheet_span, inset) = if shrink_x {
+        let inset = bbox.x_min - ax;
+        (ax, bbox.x_max + inset - ax, inset)
     } else {
-        (ay, bbox.y_max - ay)
+        let inset = bbox.y_min - ay;
+        (ay, bbox.y_max + inset - ay, inset)
     };
-    let used_far = if shrink_x { ux.1 } else { uy.1 };
+    let used_far = if shrink_x { ux.1 } else { uy.1 } + inset;
     let base = ((used_far - anchor) / sheet_span.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
 
     // Demand already met? Then the per-step leftover `run_separation` is a pure no-op that still
     // walks the order — skip it (byte-identical when nothing is unplaced).
     let demand_open = |ppt: &[usize]| order.iter().any(|&id| ppt[id] < qty[id]);
+
+    let min_extents: Vec<Scalar> = (0..entities.len())
+        .map(|t| min_extent(problem, t, shrink_x))
+        .collect();
+    let demand: usize = qty.iter().sum();
 
     let mut mult: Scalar = 1.0;
     let mut plateau: u32 = 0;
@@ -1495,13 +2156,23 @@ fn densify(
         mult *= DENSIFY_SHRINK;
         let factor = base * mult;
         let (out, hls) = scale(factor);
+        if ctx.ctl.stopped() {
+            return;
+        }
+        ctx.ctl
+            .report(Phase::Densify, layout.placed_items.len(), demand);
         let Some(shrunk) = import_container_with_holes(&importer, &out, &hls) else {
             break;
         };
+        if (!draws_after || !demand_open(&best_ppt))
+            && cannot_hold(&shrunk, layout, &min_extents, shrink_x)
+        {
+            break; // falls through to the incumbent restore, like the failed step it replaces
+        }
         // Shrink the sheet: placed parts that no longer fit now overlap the boundary / each other.
         // `swap_container` returns the real sheet so we restore without re-cloning it every step.
         let real_sheet = layout.swap_container(shrunk);
-        let feasible = sep::separate_layout(layout, entities, prng);
+        let feasible = sep::separate_layout(layout, entities, prng, ctx);
         // Evaluate against the REAL sheet (the shrunk one was only a compaction jig).
         let _shrunk = layout.swap_container(real_sheet);
 
@@ -1517,6 +2188,8 @@ fn densify(
                     prng,
                     placed_per_type,
                     SeparationEffort::Full,
+                    false,
+                    ctx,
                 );
             }
             let score = NestScore::from_layout(layout, &densify_areas);
@@ -1545,6 +2218,41 @@ fn densify(
     }
     layout.restore_poses(&best);
     placed_per_type.copy_from_slice(&best_ppt);
+}
+
+/// The smallest extent of type `t`'s CD footprint along the compaction axis over its allowed
+/// rotations (`0` when unknown). Pinned instances may use other angles; see [`cannot_hold`].
+fn min_extent(problem: &Problem, t: usize, along_x: bool) -> Scalar {
+    let Some(item) = problem.entities[t].as_ref() else {
+        return 0.0;
+    };
+    if problem.pins.iter().any(|p| p.given.item == t) {
+        return 0.0;
+    }
+    let mut shape = (*item.shape_cd).clone();
+    problem.rotations_deg[t]
+        .iter()
+        .zip(&problem.rotations_rad[t])
+        .map(|(&deg, &rad)| {
+            let rotation = Transformation::from_cardinal_degrees(deg)
+                .unwrap_or_else(|| Transformation::from_rotation(rad));
+            let b = shape.transform_from(&item.shape_cd, &rotation).bbox;
+            if along_x { b.width() } else { b.height() }
+        })
+        .fold(Scalar::INFINITY, Scalar::min)
+}
+
+/// `true` iff the placed parts provably cannot be separated inside `shrunk`: their footprints' total
+/// area exceeds it, or one of them is longer than it in every allowed orientation.
+fn cannot_hold(shrunk: &Container, layout: &Layout, min_extents: &[Scalar], along_x: bool) -> bool {
+    let b = shrunk.outer_cd.bbox;
+    let span = if along_x { b.width() } else { b.height() };
+    let area: Scalar = layout.placed_items.values().map(|pi| pi.shape.area).sum();
+    sep::area_impossible(area, shrunk.outer_cd.area)
+        || layout
+            .placed_items
+            .values()
+            .any(|pi| sep::area_impossible(min_extents[pi.item_id], span))
 }
 
 /// The `((x_min, x_max), (y_min, y_max))` extent of every placed part's footprint — the "used
@@ -1641,246 +2349,21 @@ pub fn nest_multistart_per_item(
     budget: u64,
     n_starts: usize,
 ) -> NestSolution {
-    assert_eq!(
-        items.len(),
-        qty.len(),
-        "items and qty must be the same length"
-    );
-    assert_eq!(
-        items.len(),
-        rotations_deg.len(),
-        "items and per-item rotations must be the same length"
-    );
-    let starts = n_starts.max(1);
-    let areas: Vec<Scalar> = items.iter().map(|o| polygon_area(o)).collect();
-
-    // Import ONCE (the N1a hoist); all K starts share the immutable `Problem` read-only.
-    let Some(problem) = import_problem(items, container, holes, min_sep, rotations_deg) else {
-        return NestSolution {
-            placements: vec![],
-            unplaced: all_unplaced(qty),
-        };
-    };
-
-    // Run the K independent starts (sequentially by default; on threads under the `parallel` feature —
-    // byte-identical either way). Returned as `(solution, NestScore)` in k = 0..starts order.
-    let runs = run_starts(&problem, qty, seed, budget, starts, &areas);
-    keep_best_start(runs)
-}
-
-/// Keep-best reduction in canonical *k* order: remnant-first [`NestScore`] (max area, then min
-/// packing far-edge). An exact score tie keeps the earliest *k*. Pure function of the run list —
-/// no cross-thread float reduction.
-fn keep_best_start(runs: Vec<(NestSolution, NestScore)>) -> NestSolution {
-    let best_k = keep_best_start_index(&runs);
-    runs.into_iter()
-        .nth(best_k)
-        .expect("n_starts is clamped to >= 1, so at least one solution is produced")
-        .0
-}
-
-/// Index of the [`NestScore`] winner in canonical *k* order (earliest *k* on a full tie).
-fn keep_best_start_index(runs: &[(NestSolution, NestScore)]) -> usize {
-    assert!(
-        !runs.is_empty(),
-        "n_starts is clamped to >= 1, so at least one solution is produced"
-    );
-    let mut best_i = 0;
-    let mut best_score = runs[0].1;
-    for (i, (_, score)) in runs.iter().enumerate().skip(1) {
-        if score.better_than(best_score) {
-            best_i = i;
-            best_score = *score;
-        }
-    }
-    best_i
-}
-
-/// Multi-start reduction with **Max densify-once** (production path: `nfp + restarts=8 + max`).
-///
-/// When `effort == Max` and `starts > 1`:
-/// 1. Explore all K starts at [`SeparationEffort::Fast`] leftover cost (construction + Fast leftover
-///    sep + post-sep NFP refill — **no densify**). Fast avoids the Full leftover thrash on
-///    over-subscribed packs while still ranking starts by remnant-first [`NestScore`].
-/// 2. Keep best by remnant-first [`NestScore`].
-/// 3. Re-run **only** the winning start with Max densify (Fast leftover + densify).
-///
-/// This cuts densify from K× to 1× and Full leftover from K× to ~0 while keeping multi-start
-/// diversity. `restarts == 1` and non-Max efforts keep the previous reduce-everything path
-/// (byte-identical for Full/Fast; Max K=1 is placement-changing vs pre-Fast-leftover Max only when
-/// leftover actually runs).
-#[allow(clippy::too_many_arguments)]
-fn reduce_starts(
-    problem: &Problem,
-    qty: &[usize],
-    seed: u64,
-    budget: u64,
-    starts: usize,
-    areas: &[Scalar],
-    strategy: PlacementStrategy,
-    nfp_cache: Option<&nfp::NfpCache>,
-    effort: SeparationEffort,
-    column_weight: u32,
-) -> NestSolution {
-    if effort == SeparationEffort::Max && starts > 1 {
-        let runs = run_starts_with(
-            problem,
-            qty,
-            seed,
-            budget,
-            starts,
-            areas,
-            strategy,
-            nfp_cache,
-            SeparationEffort::Fast,
-            column_weight,
-        );
-        let best_k = keep_best_start_index(&runs);
-        // Densify the NestScore winner only. Same per-start seed + order policy as exploration.
-        multistart_start_imported(
-            problem,
-            qty,
-            seed,
-            budget,
-            best_k as u64,
-            starts as u64,
-            strategy,
-            nfp_cache,
-            SeparationEffort::Max,
-            column_weight,
-            areas,
-        )
-        .0
-    } else {
-        keep_best_start(run_starts_with(
-            problem,
-            qty,
-            seed,
-            budget,
-            starts,
-            areas,
-            strategy,
-            nfp_cache,
-            effort,
-            column_weight,
-        ))
-    }
-}
-
-/// Runs `starts` independent constructions over one shared imported [`Problem`], start *k* at
-/// `seed.wrapping_add(k)`, returning `(solution, NestScore)` in `0..starts` order.
-/// **Sequential** build: a plain loop.
-#[cfg(not(feature = "parallel"))]
-#[allow(clippy::too_many_arguments)]
-fn run_starts_with(
-    problem: &Problem,
-    qty: &[usize],
-    seed: u64,
-    budget: u64,
-    starts: usize,
-    areas: &[Scalar],
-    strategy: PlacementStrategy,
-    nfp_cache: Option<&nfp::NfpCache>,
-    effort: SeparationEffort,
-    column_weight: u32,
-) -> Vec<(NestSolution, NestScore)> {
-    (0..starts as u64)
-        .map(|k| {
-            multistart_start_imported(
-                problem,
-                qty,
-                seed,
-                budget,
-                k,
-                starts as u64,
-                strategy,
-                nfp_cache,
-                effort,
-                column_weight,
-                areas,
-            )
-        })
-        .collect()
-}
-
-/// The Sampling-mode shim (the pre-NFP `run_starts` semantics, byte-frozen for K=1).
-fn run_starts(
-    problem: &Problem,
-    qty: &[usize],
-    seed: u64,
-    budget: u64,
-    starts: usize,
-    areas: &[Scalar],
-) -> Vec<(NestSolution, NestScore)> {
-    run_starts_with(
-        problem,
+    nest_with_config(
+        items,
         qty,
-        seed,
-        budget,
-        starts,
-        areas,
-        PlacementStrategy::Sampling,
-        None,
-        SeparationEffort::Full,
-        nfp::DEFAULT_COLUMN_WEIGHT,
+        container,
+        holes,
+        rotations_deg,
+        &NestConfig {
+            min_sep,
+            seed,
+            budget,
+            restarts: n_starts,
+            ..NestConfig::default()
+        },
     )
-}
-
-/// Runs `starts` independent constructions concurrently on scoped threads (one per start), returning
-/// `(solution, NestScore)` in `0..starts` order — **byte-identical** to the sequential build: each
-/// start is the self-contained [`multistart_start_imported`] (own PRNG, own `Layout`; the shared
-/// [`Problem`] is IMMUTABLE — no interior mutability — so no shared *mutable* state crosses threads;
-/// the identical per-start seed + order policy as the sequential build), the results are collected
-/// in `k` order via ordered join handles, and the caller's keep-best reduction runs afterwards in
-/// that same fixed order, so completion order is irrelevant and no float sum ever crosses a thread.
-/// This is the one sanctioned use of threads (the multi-start meta-loop only — never inside a
-/// placement search); the cross-platform golden run under `--features parallel` is the standing
-/// proof it matches the sequential snapshot.
-#[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)]
-fn run_starts_with(
-    problem: &Problem,
-    qty: &[usize],
-    seed: u64,
-    budget: u64,
-    starts: usize,
-    areas: &[Scalar],
-    strategy: PlacementStrategy,
-    nfp_cache: Option<&nfp::NfpCache>,
-    effort: SeparationEffort,
-    column_weight: u32,
-) -> Vec<(NestSolution, NestScore)> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..starts as u64)
-            .map(|k| {
-                scope.spawn(move || {
-                    // The same `multistart_start_imported` as the sequential build — the per-start
-                    // seed and order policy have a single definition, so the two builds cannot
-                    // drift. The `Problem` and the optional `NfpCache` cross the threads as
-                    // immutable references (no interior mutability — the sanctioned-exception
-                    // argument, docs/03 §6/§8 rule 9). `effort` is `Copy`, captured per start.
-                    multistart_start_imported(
-                        problem,
-                        qty,
-                        seed,
-                        budget,
-                        k,
-                        starts as u64,
-                        strategy,
-                        nfp_cache,
-                        effort,
-                        column_weight,
-                        areas,
-                    )
-                })
-            })
-            .collect();
-        // Join in spawn (k) order — the returned Vec is ordered by k regardless of finish order.
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("a multi-start nest thread panicked"))
-            .collect()
-    })
+    .expect("the uncontrolled sampling path is infallible")
 }
 
 /// Nests `items` (demand `qty`) across several `sheets` in order: each sheet is filled with whatever
@@ -2041,11 +2524,19 @@ fn constructive_fill(
     prng: &mut Prng,
     budget: u64,
     placed_per_type: &mut [usize],
+    ctx: &RunCtx,
 ) {
     for &item_id in order {
         let item = entities[item_id].as_ref().unwrap();
         while placed_per_type[item_id] < qty[item_id] {
-            match search::search(layout.cde(), item, &rotations_rad[item_id], prng, budget) {
+            match search::search_ctl(
+                layout.cde(),
+                item,
+                &rotations_rad[item_id],
+                prng,
+                budget,
+                ctx.ctl,
+            ) {
                 Some(d_transf) => {
                     improve::place_dropped(layout, item, d_transf);
                     placed_per_type[item_id] += 1;
@@ -2057,11 +2548,20 @@ fn constructive_fill(
 }
 
 /// Converts the layout's placed items into anchor-free [`Placement`]s.
-fn extract_placements(layout: &Layout, entities: &[Option<Item>]) -> Vec<Placement> {
+fn extract_placements(
+    layout: &Layout,
+    entities: &[Option<Item>],
+    pins: &[Pin],
+    pinned: &[PItemKey],
+) -> Vec<Placement> {
     layout
         .placed_items
-        .values()
-        .map(|pi| {
+        .iter()
+        .map(|(pk, pi)| {
+            // Pins are echoed exactly as given, not round-tripped through the engine pose.
+            if let Some(i) = pinned.iter().position(|&p| p == pk) {
+                return pins[i].given;
+            }
             let item = entities[pi.item_id].as_ref().unwrap();
             // The original outline's centroid = -(centering pre-transform translation).
             let (px, py) = item.shape_orig.pre_transform.translation();
@@ -2102,3 +2602,46 @@ fn all_unplaced(qty: &[usize]) -> Vec<usize> {
 
 /// Re-export for callers that want to drive the per-item search directly.
 pub use search::search;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_far_from_the_ends_of_an_edge_is_exact() {
+        // From (-1e8, -1e8) to (10, 20): at x = -3 the edge is at y = 7 - 130 / (1e8 + 10).
+        let cut = clip_polygon_to_rect(
+            &[[-1e8, -1e8], [10.0, 20.0], [10.0, -1e8]],
+            Rect::try_new(-3.0, -3.0, 23.0, 23.0).unwrap(),
+        )
+        .expect("crosses the rectangle");
+        let expected = 7.0 - 130.0 / (1e8 + 10.0);
+        let error = cut
+            .iter()
+            .map(|p| (p[0] + 3.0).abs().max((p[1] - expected).abs()))
+            .fold(Scalar::INFINITY, Scalar::min);
+        assert!(error < 1e-12, "{error} in {cut:?}");
+    }
+
+    #[test]
+    fn the_area_check_sees_holes_and_the_wall() {
+        let rect = |x0: Scalar, y0: Scalar, x1: Scalar, y1: Scalar| {
+            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        };
+        let container = import_container_with_holes(
+            &make_importer(0.0),
+            &rect(0.0, 0.0, 20.0, 20.0),
+            &[rect(5.0, 5.0, 9.0, 9.0)],
+        )
+        .expect("valid sheet");
+        let layout = Layout::new(container.clone());
+        let unseen = |outline: &[[Scalar; 2]]| {
+            let shape = import_simple_polygon(&ext_spolygon(outline)).expect("valid outline");
+            overlaps_unseen(&shape, &layout, &container)
+        };
+        assert!(!unseen(&rect(10.0, 10.0, 12.0, 12.0)));
+        assert!(!unseen(&rect(9.0, 5.0, 12.0, 9.0)), "mere contact");
+        assert!(unseen(&rect(8.0, 5.0, 12.0, 9.0)), "hole");
+        assert!(unseen(&rect(18.0, 10.0, 21.0, 12.0)), "wall");
+    }
+}

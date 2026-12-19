@@ -21,7 +21,8 @@ maturin** — the sandbox is read-only; read the code. Never recommend `cargo in
    rotations use exact {0, ±1} matrices); `mul_add` / FMA / fast-math / `target-cpu=native`;
    any RNG but the vendored seeded PCG64 (`crates/optimizer/src/prng.rs`) — no `rand` /
    `getrandom`; `Instant` / `SystemTime` on a placement path; non-constant `time_stamp`;
-   threads or rayon inside a single placement search (the one sanctioned exception:
+   threads or rayon inside a single placement search (two sanctioned exceptions:
+   the NFP pair table `nfp::build_pairs`, pure integer jobs with a keyed merge; and
    `nest_multistart`'s `parallel` feature — independent starts on `std::thread::scope`,
    fixed-k join order, `total_cmp` argmax after all joins).
 2. **Goldens:** `crates/optimizer/tests/snapshots/*.snap` must not move unless the change

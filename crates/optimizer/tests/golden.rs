@@ -21,9 +21,10 @@ use std::process::Command;
 
 /// Runs the `golden_dump` binary in a fresh process and returns its stdout. `CARGO_BIN_EXE_*` is
 /// injected by cargo for binaries in this package.
-fn run_golden_dump() -> String {
+fn run_golden_dump(args: &[&str]) -> String {
     let exe = env!("CARGO_BIN_EXE_golden_dump");
     let output = Command::new(exe)
+        .args(args)
         .output()
         .expect("failed to run the golden_dump binary");
     assert!(
@@ -37,13 +38,19 @@ fn run_golden_dump() -> String {
 
 #[test]
 fn golden_placements_match_snapshot() {
-    insta::assert_snapshot!(run_golden_dump());
+    insta::assert_snapshot!(run_golden_dump(&[]));
+}
+
+/// The 0.7.0 opt-in features (bounded tail, pinned parts) in their own snapshot file.
+#[test]
+fn golden_opt_in_placements_match_snapshot() {
+    insta::assert_snapshot!(run_golden_dump(&["opt-in"]));
 }
 
 #[test]
 fn cross_subprocess_byte_identical() {
-    let first = run_golden_dump();
-    let second = run_golden_dump();
+    let first = run_golden_dump(&[]);
+    let second = run_golden_dump(&[]);
     assert_eq!(
         first, second,
         "two independent processes must produce byte-identical solver output"

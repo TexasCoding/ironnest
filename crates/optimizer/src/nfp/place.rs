@@ -22,7 +22,7 @@ use ironnest_geo::{DTransformation, Scalar};
 use super::geom::{quantize, unquantize};
 use super::{NfpCache, PlacedObstacle, candidates};
 use crate::prng::Prng;
-use crate::{improve, search};
+use crate::{RunCtx, improve, search};
 
 /// Diagnostic counters for the NFP pass (docs/03 §9.4 op-count gates; §10 rejection target).
 #[derive(Debug, Default, Clone, Copy)]
@@ -54,6 +54,7 @@ pub(crate) fn place_pass(
     placed_per_type: &mut [usize],
     stats: &mut NfpPlaceStats,
     column_weight: u32,
+    ctx: &RunCtx,
 ) {
     for &t in order {
         let Some(item) = entities[t].as_ref() else {
@@ -77,6 +78,7 @@ pub(crate) fn place_pass(
                 stats,
                 &mut buffer,
                 column_weight,
+                ctx,
             ) {
                 placed_per_type[t] += 1;
             } else {
@@ -91,16 +93,22 @@ pub(crate) fn place_pass(
 pub(crate) fn obstacles_from_layout(
     layout: &Layout,
     rotations_rad: &[Vec<Scalar>],
+    ctx: &RunCtx,
 ) -> Vec<PlacedObstacle> {
     let mut out = Vec::with_capacity(layout.placed_items.len());
-    for pi in layout.placed_items.values() {
+    for (pk, pi) in &layout.placed_items {
         let rot = pi.d_transf.rotation();
         // Rotations on placed items are bit-identical to a member of the allowed set.
         #[allow(clippy::float_cmp)] // exact identity by construction
-        let rot_idx = rotations_rad[pi.item_id]
-            .iter()
-            .position(|&v| v == rot)
-            .expect("placed rotation must come from the allowed set");
+        let found = rotations_rad[pi.item_id].iter().position(|&v| v == rot);
+        let Some(rot_idx) = found else {
+            // Only a pin may use another angle; those are folded into the IFPs at assembly.
+            assert!(
+                ctx.is_pinned(pk),
+                "placed rotation must come from the allowed set"
+            );
+            continue;
+        };
         let (tx, ty) = pi.d_transf.translation();
         out.push(PlacedObstacle {
             item_id: pi.item_id,
@@ -127,12 +135,16 @@ fn try_place_one(
     stats: &mut NfpPlaceStats,
     buffer: &mut SPolygon,
     column_weight: u32,
+    ctx: &RunCtx,
 ) -> bool {
     // Candidates across the allowed rotations, merged under the exact lexicographic tie-break
     // (cost, rot_idx, x, y) — docs/03 §5.2.
     let n_rots = rotations_rad[t].len();
-    let mut cands: Vec<(i64, usize, i64, i64)> = Vec::new();
+    let mut cands: Vec<(i128, usize, i64, i64)> = Vec::new();
     for r in 0..n_rots {
+        if ctx.ctl.stopped() {
+            return false;
+        }
         let region = cache.feasible_region(t, r, placed);
         let rot_cands = candidates(&region, cache.loss_offsets(t, r), column_weight);
         cands.reserve(rot_cands.len());
@@ -164,7 +176,9 @@ fn try_place_one(
     if budget == 0 {
         return false;
     }
-    if let Some(transf) = search::search(layout.cde(), item, &rotations_rad[t], prng, budget) {
+    if let Some(transf) =
+        search::search_ctl(layout.cde(), item, &rotations_rad[t], prng, budget, ctx.ctl)
+    {
         let settled = improve::place_dropped(layout, item, transf);
         let rot = settled.rotation();
         // The sampled rotation is bit-identical to a member of the allowed set (the sampler picks
