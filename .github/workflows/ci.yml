@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS-14 = Apple-silicon (arm64); the others are x86-64 — the three shipping targets.
-        os: [macos-14, windows-latest, ubuntu-latest]
+        # macos-26 = Apple-silicon (arm64); the others are x86-64 — the three shipping targets.
+        os: [macos-26, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

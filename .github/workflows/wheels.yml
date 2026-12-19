@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64, manylinux: auto }
-          - { os: macos-14, target: aarch64 }
+          - { os: macos-26, target: aarch64 }
           - { os: windows-latest, target: x64 }
     runs-on: ${{ matrix.os }}
     # Read at compile time by `option_env!("IRONNEST_GIT_SHA")` in crates/py/src/lib.rs to stamp the
